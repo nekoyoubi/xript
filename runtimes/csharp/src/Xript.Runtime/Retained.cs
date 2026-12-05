@@ -78,6 +78,7 @@ public sealed class RetainException : Exception
 internal sealed class RetainedRecord
 {
     internal required string Token { get; init; }
+    internal required long Serial { get; init; }
     internal required string Binding { get; init; }
     internal required string? Owner { get; init; }
     internal required int Thread { get; init; }
@@ -121,6 +122,7 @@ internal sealed class RetainedRegistry
         var created = new RetainedRecord
         {
             Token = $"{TokenPrefix}{id}:{_nonce}:{binding}",
+            Serial = id,
             Binding = binding,
             Owner = owner,
             Thread = Environment.CurrentManagedThreadId,
@@ -158,6 +160,16 @@ internal sealed class RetainedRegistry
         var owned = _live.Values.Where(r => r.Owner == owner).ToList();
         foreach (var record in owned) Release(record);
         return owned.Count;
+    }
+
+    /// <summary>The serial of the last callback retained so far, for <see cref="ReleaseOwnerSince"/>.</summary>
+    internal long Mark => _nextId;
+
+    /// <summary>Releases the callbacks <paramref name="owner"/> supplied after <paramref name="mark"/>.</summary>
+    internal void ReleaseOwnerSince(string owner, long mark)
+    {
+        foreach (var record in _live.Values.Where(r => r.Owner == owner && r.Serial > mark).ToList())
+            Release(record);
     }
 
     internal void ReleaseAll()

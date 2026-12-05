@@ -97,7 +97,7 @@ export const GUARDED_JSON_SOURCE = `(function () {
 	function picked(value, keys) {
 		var copy = {};
 		for (var i = 0; i < keys.length; i++) {
-			defineProperty(copy, keys[i], { value: value[keys[i]], writable: true, enumerable: true, configurable: true });
+			defineProperty(copy, keys[i], { __proto__: null, value: value[keys[i]], writable: true, enumerable: true, configurable: true });
 		}
 		return copy;
 	}
@@ -132,7 +132,7 @@ export const GUARDED_JSON_SOURCE = `(function () {
 	}
 
 	function fix(target, key, value) {
-		defineProperty(target, key, { value: value, writable: false, enumerable: false, configurable: false });
+		defineProperty(target, key, { __proto__: null, value: value, writable: false, enumerable: false, configurable: false });
 	}
 
 	function sealedPattern(pattern) {
@@ -181,10 +181,10 @@ export const GUARDED_JSON_SOURCE = `(function () {
 		return apply(nativeParse, JSONObject, [source, reviver]);
 	}
 
-	defineProperty(stringify, "name", { value: "stringify", configurable: true });
-	defineProperty(JSONObject, "stringify", { value: stringify, writable: true, enumerable: false, configurable: true });
-	defineProperty(parse, "name", { value: "parse", configurable: true });
-	defineProperty(JSONObject, "parse", { value: parse, writable: true, enumerable: false, configurable: true });
+	defineProperty(stringify, "name", { __proto__: null, value: "stringify", configurable: true });
+	defineProperty(JSONObject, "stringify", { __proto__: null, value: stringify, writable: true, enumerable: false, configurable: true });
+	defineProperty(parse, "name", { __proto__: null, value: "parse", configurable: true });
+	defineProperty(JSONObject, "parse", { __proto__: null, value: parse, writable: true, enumerable: false, configurable: true });
 })()`;
 
 

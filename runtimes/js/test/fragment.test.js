@@ -552,6 +552,44 @@ describe("sandbox fragment API", () => {
 		runtime.dispose();
 	});
 
+	it("calls every lifecycle handler as (bindings, fragment)", () => {
+		const runtime = xript.createRuntime(appManifest, {
+			hostBindings: { log: () => {} },
+		});
+		const lifecycles = ["mount", "unmount", "update", "suspend", "resume"];
+
+		runtime.execute(lifecycles.map((lifecycle) => `
+			hooks.fragment.${lifecycle}("panel", function(bindings, fragment) {
+				fragment.setText(".status", bindings.label + ":" + arguments.length);
+			});
+		`).join("\n"));
+
+		for (const lifecycle of lifecycles) {
+			const ops = runtime.fireFragmentHook("panel", lifecycle, { label: lifecycle });
+			assert.deepEqual(
+				ops.map((op) => [op.op, op.selector, op.value]),
+				[["setText", ".status", `${lifecycle}:2`]],
+				lifecycle,
+			);
+		}
+		runtime.dispose();
+	});
+
+	it("releases the queued operations when reading one of them throws", () => {
+		const runtime = xript.createRuntime(appManifest, {
+			hostBindings: { log: () => {} },
+		});
+		runtime.execute(`
+			function Unreadable() {}
+			Object.defineProperty(Unreadable.prototype, "toJSON", { get: function () { throw new Error("unreadable op"); } });
+			hooks.fragment.update("panel", function(bindings, fragment) {
+				fragment.setText(".status", new Unreadable());
+			});
+		`);
+		assert.throws(() => runtime.fireFragmentHook("panel", "update", {}), /unreadable op/);
+		runtime.dispose();
+	});
+
 	it("returns empty array when no handlers registered", () => {
 		const runtime = xript.createRuntime(appManifest, {
 			hostBindings: { log: () => {} },

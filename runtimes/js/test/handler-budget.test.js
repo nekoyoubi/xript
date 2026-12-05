@@ -83,6 +83,45 @@ for (const [label, make] of [
 			runtime.dispose();
 		});
 
+		it("reads every async fire and emit result under the budget when budgets are on", async () => {
+			const runtime = await factory.createRuntime(manifest, { hostBindings: {}, budgetHandlers: true });
+			const hostile = "{ toJSON: function () { for (;;) {} } }";
+			runtime.execute(
+				`hooks.tick(async function () { await null; return ${hostile}; }); ` +
+					`events.on('ping', function () { return ${hostile}; }); ` +
+					`events.on('ping', async function () { await null; return ${hostile}; });`,
+			);
+			await assert.rejects(runtime.fireHookAsync("tick"), (e) => e.name === "ExecutionLimitError");
+			await assert.rejects(runtime.emitAsync("ping"), (e) => e.name === "ExecutionLimitError");
+			assert.equal(runtime.execute("'still usable'").value, "still usable");
+			runtime.dispose();
+		});
+
+		it("reports a handler continuation its budget stopped to the handler-failure sink", async () => {
+			const errors = [];
+			const runtime = await factory.createRuntime(manifest, { hostBindings: {}, onHookError: (error) => errors.push(error) });
+			runtime.loadMod(
+				{ xript: "0.10", name: "looper", version: "1.0.0", entry: "main.js" },
+				{
+					fragmentSources: {
+						"main.js":
+							"hooks.tick(function () { Promise.resolve().then(function () { for (;;) {} }); return 'ran'; }); " +
+							"events.on('ping', function () { Promise.resolve().then(function () { for (;;) {} }); return 'pinged'; });",
+					},
+				},
+			);
+			assert.deepEqual(runtime.fireHook("tick"), ["ran"]);
+			assert.deepEqual(runtime.emit("ping"), ["pinged"]);
+			assert.deepEqual(
+				errors.map(({ kind, id, mod, name }) => ({ kind, id, mod, name })),
+				[
+					{ kind: "hook", id: "tick", mod: "looper", name: "ExecutionLimitError" },
+					{ kind: "event", id: "ping", mod: "looper", name: "ExecutionLimitError" },
+				],
+			);
+			runtime.dispose();
+		});
+
 		it("gives every fire a fresh budget and honours a hook's own limits", async () => {
 			const realNow = Date.now;
 			let now = realNow();

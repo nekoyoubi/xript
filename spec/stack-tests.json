@@ -4,7 +4,19 @@
     "Each case's `script` is spliced into `template` at `SCRIPT`, and the runtime executes the result. It must evaluate to `\"caught\"` (the recursion stopped with an error the script caught) or `\"ok\"` (the runtime carried it to the end). Which of the two is the runtime's own business: a corpus case never requires a deep recursion to succeed, because engines bound different built-ins at different depths.",
     "After every case the same runtime executes `after`, which must evaluate to `afterExpected`: an exhausted stack leaves the runtime usable. Disposing the runtime afterwards must not fail.",
     "A deep value is built with a loop, and deep JSON text with `Array.prototype.join`, so building it never recurses; only the operation the case names does.",
-    "The manifest's `timeout_ms` is generous on purpose. Building and walking 100000 levels is slow on some engines and on small machines, and a case is about the stack, not the time budget, so running out of time would only hide what the case checks."
+    "The manifest's `timeout_ms` is generous on purpose. Building and walking 100000 levels is slow on some engines and on small machines, and a case is about the stack, not the time budget, so running out of time would only hide what the case checks.",
+    "Each of `entryCases` is mod source nested too deeply for any engine, which a runtime may scan on the host before the engine sees it. Its source is `prefix`, then `repeat` written `count` times, then `suffix`. The runtime is created from `entryManifest`, which declares a binding so that a runtime checking top-level `var` declarations against binding names has something to check, and the host supplies no binding functions. It loads a mod (`{ \"xript\": \"0.10\", \"name\": \"deep\", \"version\": \"1.0.0\", \"entry\": \"main.js\" }`) with that source as `main.js`. Loading must end with the runtime's mod entry error, or succeed; it must never take down the host process. The same runtime then executes `after` as above."
+  ],
+  "entryManifest": {
+    "xript": "0.10",
+    "name": "stack-entry-probe",
+    "limits": { "timeout_ms": 60000 },
+    "bindings": { "probe": { "description": "A binding a top-level var must not redeclare." } }
+  },
+  "entryCases": [
+    { "name": "deeply nested array destructuring in a top-level var", "prefix": "var ", "repeat": "[", "count": 20000, "suffix": "" },
+    { "name": "deeply nested object destructuring in a top-level var", "prefix": "var ", "repeat": "{ a: ", "count": 20000, "suffix": "" },
+    { "name": "deeply nested array destructuring with an initializer", "prefix": "var ", "repeat": "[", "count": 20000, "suffix": "x] = 0;" }
   ],
   "manifest": {
     "xript": "0.10",

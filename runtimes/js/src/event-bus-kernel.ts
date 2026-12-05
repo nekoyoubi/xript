@@ -14,6 +14,9 @@
  * - `caller()`: the calling mod's id, or null for code no mod owns
  * - `enter(owner)` / `leave()`: push and pop the caller context around each handler
  * - `satisfies(capability)`: whether the runtime's granted set satisfies a capability
+ * - `report(event, owner, name, message, stack)` (optional): called once for each handler that
+ *   throws, with the event id it subscribed to, its owner, and the thrown value read into text.
+ *   Without it the thrown value is never read, as before
  * - `installGlobal`: `false` leaves the `events` global alone, for a runtime that did not install
  *   it before the bus existed and must not now replace a host binding of that name
  * - `peer` (optional): joins this bus to others into one bus, for runtimes that share it (a Rust
@@ -40,7 +43,13 @@
  *
  * It assigns the frozen `events` global and returns the host API: `emit(token, id, args)`
  * (results as `{ owner, value }`), `cancelOwned(token, owner)`, `declare(token, entry)`, and
- * `serveInbox(token)`, which runs every request a peer has queued for this runtime. With a peer,
+ * `serveInbox(token)`, which runs every request a peer has queued for this runtime.
+ * `checkpoint(token, owner)` notes the bus as a mod load begins and returns its number;
+ * `rollback(token, checkpoint)` undoes every subscription, declaration and namespace claim that
+ * owner made since, putting back an earlier same-name declaration it revised, and
+ * `release(token, checkpoint)` forgets a checkpoint whose load stood. Entries are told apart by
+ * when they were made, not only by owner, so a live mod of the same name keeps what it held
+ * before the checkpoint. With a peer,
  * `begin(token, id, args)`, `step(token, session)`, `resume(token, session, outcome)` and
  * `finish(token, session)` let a host drive one emit a delivery at a time, waiting on a handler
  * another runtime holds outside the sandbox instead of inside it.
@@ -53,6 +62,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	var leave = host.leave;
 	var satisfies = host.satisfies;
 	var peer = host.peer || null;
+	var report = typeof host.report === "function" ? host.report : null;
 	var parse = JSON.parse;
 	var stringify = JSON.stringify;
 	var objectKeys = Object.keys;
@@ -65,13 +75,14 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	var ID_GRAMMAR = /^[a-z][a-z0-9.-]*$/;
 	var VARIABLE_SEGMENT = /^<[A-Za-z_][A-Za-z0-9_]*>$/;
 	var ENTRY_FIELDS = ["id", "description", "payload", "capability", "emit", "pattern", "addressed", "keys"];
-	var SKIPPED = { ran: false };
+	var SKIPPED = { __proto__: null, ran: false };
 	var SPECIAL_KEY = "$xript";
 	var SPECIAL_VALUES = { "undefined": undefined, "NaN": NaN, "Infinity": Infinity, "-Infinity": -Infinity, "-0": -0 };
 	var encode = typeof host.encode === "function" ? host.encode : null;
 	var DECIMAL = /^-?[0-9]+$/;
 	var BigIntCtor = typeof BigInt === "function" ? BigInt : null;
 	var SymbolCtor = Symbol;
+	var StringCtor = String;
 	var fromCharCode = String.fromCharCode;
 	var BindingErrorCtor = typeof BindingError === "function" ? BindingError : null;
 	var CapabilityDeniedErrorCtor = typeof CapabilityDeniedError === "function" ? CapabilityDeniedError : null;
@@ -87,6 +98,16 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	var regexpExec = RegExp.prototype.exec;
 	var promiseResolve = Promise.resolve;
 	var promiseReject = Promise.reject;
+	var getPrototypeOf = Object.getPrototypeOf;
+	var describeOwn = Object.getOwnPropertyDescriptor;
+	var reflectGet = Reflect.get;
+	var ObjectProto = Object.prototype;
+	var ArrayProto = Array.prototype;
+	var FunctionProto = getPrototypeOf(function () {});
+	var numberValueOf = Number.prototype.valueOf;
+	var stringValueOf = String.prototype.valueOf;
+	var booleanValueOf = Boolean.prototype.valueOf;
+	var TypeErrorCtor = TypeError;
 
 	function hasOwnKey(object, key) {
 		return reflectApply(hasOwn, object, [key]);
@@ -96,8 +117,16 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 		return object !== null && typeof object === "object" && hasOwnKey(object, key) ? object[key] : undefined;
 	}
 
+	function unshared(object, key) {
+		for (var target = object; target !== null; target = getPrototypeOf(target)) {
+			if (target === ObjectProto || target === ArrayProto || target === FunctionProto) return undefined;
+			if (describeOwn(target, key) !== undefined) return reflectGet(target, key, object);
+		}
+		return undefined;
+	}
+
 	function put(object, key, value) {
-		define(object, key, { value: value, writable: true, enumerable: true, configurable: true });
+		define(object, key, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
 	}
 
 	function append(list, value) {
@@ -152,7 +181,11 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	}
 
 	function bare(value) {
-		if (value === null || typeof value !== "object" || isArray(value)) return value;
+		if (value === null || typeof value !== "object") return value;
+		if (isArray(value)) {
+			setPrototypeOf(value, null);
+			return value;
+		}
 		var out = create(null);
 		var keys = objectKeys(value);
 		for (var i = 0; i < keys.length; i++) out[keys[i]] = value[keys[i]];
@@ -167,7 +200,12 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	var handlers = create(null);
 
 	function blankState() {
-		return { catalogue: [], byEvent: create(null), subscriptions: create(null), spent: create(null), claims: [], sequence: 0, seeded: false };
+		return { __proto__: null, catalogue: bareList(), byEvent: create(null), subscriptions: create(null), spent: create(null), claims: bareList(), sequence: 0, stamp: 0, seeded: false };
+	}
+
+	function stampIn(state) {
+		state.stamp += 1;
+		return state.stamp;
 	}
 
 	function filled(state) {
@@ -212,7 +250,41 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	}
 
 	function copy(value) {
-		return value === undefined ? undefined : parse(stringify(value));
+		return value === undefined ? undefined : parse(stringify(plain(value, bareList())));
+	}
+
+	function copyBare(value) {
+		return value === undefined ? undefined : parseBare(stringify(plain(value, bareList())));
+	}
+
+	function unwrapped(value) {
+		var proto = getPrototypeOf(value);
+		if (proto === ObjectProto || proto === ArrayProto || proto === null) return value;
+		try { return reflectApply(numberValueOf, value, []); } catch (ignored) {}
+		try { return reflectApply(stringValueOf, value, []); } catch (ignored) {}
+		try { return reflectApply(booleanValueOf, value, []); } catch (ignored) {}
+		return value;
+	}
+
+	function plain(value, open) {
+		if (value === null || typeof value !== "object") return value;
+		var toJSON = unshared(value, "toJSON");
+		if (typeof toJSON === "function") return plain(reflectApply(toJSON, value, [""]), open);
+		var primitive = unwrapped(value);
+		if (primitive !== value) return primitive;
+		if (indexIn(open, value) !== -1) throw new TypeErrorCtor("a cyclic value cannot be copied");
+		open[open.length] = value;
+		var out;
+		if (isArray(value)) {
+			out = bareList();
+			for (var i = 0; i < value.length; i++) out[i] = plain(value[i], open);
+		} else {
+			out = create(null);
+			var keys = objectKeys(value);
+			for (var k = 0; k < keys.length; k++) out[keys[k]] = plain(value[keys[k]], open);
+		}
+		open.length -= 1;
+		return out;
 	}
 
 	function isPlainObject(value) {
@@ -309,7 +381,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 		if (keys.length === 0) return true;
 		if (args.length !== 1 || !isPlainObject(args[0])) return false;
 		for (var i = 0; i < keys.length; i++) {
-			if (args[0][keys[i]] !== match[keys[i]]) return false;
+			if (own(args[0], keys[i]) !== match[keys[i]]) return false;
 		}
 		return true;
 	}
@@ -328,6 +400,21 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 
 	function isMine(subscription) {
 		return peer === null || subscription.worker === peer.self;
+	}
+
+	function reportFailure(subscription, error) {
+		var name = "Error", message = "", stack = null;
+		if (error !== null && (typeof error === "object" || typeof error === "function")) {
+			try { var n = unshared(error, "name"); if (typeof n === "string") name = n; } catch (ignored) {}
+			try { var m = unshared(error, "message"); if (typeof m === "string") message = m; } catch (ignored) {}
+			try { var s = unshared(error, "stack"); if (typeof s === "string") stack = s; } catch (ignored) {}
+		} else {
+			try { message = StringCtor(error); } catch (ignored) {}
+		}
+		var owner = subscription.owner === undefined ? null : subscription.owner;
+		try {
+			report(subscription.event, owner, name, message, stack);
+		} catch (ignored) {}
 	}
 
 	function serve(subscriptionToken, args) {
@@ -355,14 +442,15 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 			value = reflectApply(held.handler, undefined, argsFor(args));
 		} catch (error) {
 			value = undefined;
+			if (report !== null) reportFailure(subscription, error);
 		} finally {
 			leave();
 		}
-		return { ran: true, owner: subscription.owner, value: value };
+		return { __proto__: null, ran: true, owner: subscription.owner, value: value };
 	}
 
 	function marker(key, tag) {
-		var crossing = {};
+		var crossing = create(null);
 		put(crossing, key, tag);
 		return crossing;
 	}
@@ -400,7 +488,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 		for (var i = 0; i < keys.length; i++) {
 			var child = value[keys[i]];
 			if (child === null || typeof child !== "object") continue;
-			define(value, keys[i], { value: fromJson(child), writable: true, enumerable: true, configurable: true });
+			define(value, keys[i], { __proto__: null, value: fromJson(child), writable: true, enumerable: true, configurable: true });
 		}
 		return value;
 	}
@@ -427,13 +515,14 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 		if (size === 1 && hasOwnKey(SPECIAL_VALUES, tag)) return { value: SPECIAL_VALUES[tag] };
 		if (size === 1 && tag === "symbol") return { value: SymbolCtor() };
 		if (size !== 2) return null;
-		if (tag === "bigint" && BigIntCtor !== null && typeof value.value === "string" && test(DECIMAL, value.value)) {
-			return { value: BigIntCtor(value.value) };
+		var digits = own(value, "value"), description = own(value, "description"), units = own(value, "units"), up = own(value, "up");
+		if (tag === "bigint" && BigIntCtor !== null && typeof digits === "string" && test(DECIMAL, digits)) {
+			return { value: BigIntCtor(digits) };
 		}
-		if (tag === "symbol" && typeof value.description === "string") return { value: SymbolCtor(value.description) };
-		if (tag === "string" && isArray(value.units) && allUnits(value.units)) return { value: fromUnits(value.units) };
-		if (tag === "cycle" && typeof value.up === "number" && value.up % 1 === 0 && value.up >= 1 && value.up <= ancestors.length) {
-			return { value: ancestors[ancestors.length - value.up].node };
+		if (tag === "symbol" && typeof description === "string") return { value: SymbolCtor(description) };
+		if (tag === "string" && isArray(units) && allUnits(units)) return { value: fromUnits(units) };
+		if (tag === "cycle" && typeof up === "number" && up % 1 === 0 && up >= 1 && up <= ancestors.length) {
+			return { value: ancestors[ancestors.length - up].node };
 		}
 		return null;
 	}
@@ -445,7 +534,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	}
 
 	function fromTape(tape) {
-		var ancestors = [];
+		var ancestors = bareList();
 		var root;
 		var key = null;
 		for (var i = 0; i < tape.length; i++) {
@@ -466,7 +555,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 			} else {
 				var holder = ancestors[ancestors.length - 1].node;
 				var slot = isArray(holder) ? holder.length : key;
-				define(holder, slot, { value: value, writable: true, enumerable: true, configurable: true });
+				define(holder, slot, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
 			}
 			if (opened !== null) ancestors[ancestors.length] = { node: opened };
 		}
@@ -480,12 +569,12 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	function argsFromWire(list) {
 		if (encode === null) return fromJson(list);
 		var args = [];
-		for (var i = 0; i < list.length; i++) args[i] = fromTape(list[i]);
+		for (var i = 0; i < list.length; i++) append(args, fromTape(list[i]));
 		return args;
 	}
 
 	function requestText(subscriptionToken, args) {
-		if (encode === null) return toCrossing({ token: subscriptionToken, args: args });
+		if (encode === null) return toCrossing({ __proto__: null, token: subscriptionToken, args: args });
 		var parts = [];
 		for (var i = 0; i < args.length; i++) append(parts, encode(args[i]));
 		return '{"token":' + stringify(subscriptionToken) + ',"args":[' + reflectApply(arrayJoin, parts, [","]) + "]}";
@@ -496,12 +585,12 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	}
 
 	function encodeOutcome(outcome) {
-		if (!outcome.ran) return stringify({ ran: false });
+		if (!outcome.ran) return stringify({ __proto__: null, ran: false });
 		if (encode === null) {
 			try {
-				return toCrossing({ ran: true, owner: outcome.owner, value: outcome.value });
+				return toCrossing({ __proto__: null, ran: true, owner: outcome.owner, value: outcome.value });
 			} catch (error) {
-				return toCrossing({ ran: true, owner: outcome.owner, value: undefined });
+				return toCrossing({ __proto__: null, ran: true, owner: outcome.owner, value: undefined });
 			}
 		}
 		var encodedValue;
@@ -515,7 +604,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 
 	function decodeOutcome(outcome) {
 		if (!own(outcome, "ran")) return SKIPPED;
-		return { ran: true, owner: own(outcome, "owner"), value: fromWire(own(outcome, "value")) };
+		return { __proto__: null, ran: true, owner: own(outcome, "owner"), value: fromWire(own(outcome, "value")) };
 	}
 
 	function serveRequest(request) {
@@ -553,13 +642,13 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 			var subscriptionToken = session.snapshot[session.index];
 			var subscription = view(function (state) { return state.subscriptions[subscriptionToken] || null; });
 			if (subscription !== null && !isMine(subscription)) {
-				return stringify({ remote: subscription.worker, request: requestText(subscriptionToken, session.args) });
+				return stringify({ __proto__: null, remote: subscription.worker, request: requestText(subscriptionToken, session.args) });
 			}
 			var outcome = subscription === null ? SKIPPED : serve(subscriptionToken, session.args);
-			if (outcome.ran) session.results[session.results.length] = { owner: outcome.owner, value: outcome.value };
+			if (outcome.ran) session.results[session.results.length] = { __proto__: null, owner: outcome.owner, value: outcome.value };
 			session.index += 1;
 		}
-		return stringify({ done: true });
+		return stringify({ __proto__: null, done: true });
 	}
 
 	function listenersOf(id) {
@@ -571,7 +660,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 		var results = bareList();
 		for (var i = 0; i < snapshot.length; i++) {
 			var outcome = deliver(snapshot[i], args);
-			if (outcome.ran) results[results.length] = { owner: outcome.owner, value: outcome.value };
+			if (outcome.ran) results[results.length] = { __proto__: null, owner: outcome.owner, value: outcome.value };
 		}
 		return results;
 	}
@@ -589,6 +678,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 
 	function dispatchAwaiting(id, args) {
 		var session = {
+			__proto__: null,
 			snapshot: listenersOf(id),
 			args: args,
 			index: 0,
@@ -614,7 +704,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 				}
 				try {
 					var outcome = decodeOutcome(parse(message));
-					if (outcome.ran) session.results[session.results.length] = { owner: outcome.owner, value: outcome.value };
+					if (outcome.ran) session.results[session.results.length] = { __proto__: null, owner: outcome.owner, value: outcome.value };
 					session.index += 1;
 				} catch (error) {
 					reject(error);
@@ -627,7 +717,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 	}
 
 	function cancelToken(subscriptionToken) {
-		var key = isPlainObject(subscriptionToken) ? subscriptionToken.id : subscriptionToken;
+		var key = isPlainObject(subscriptionToken) ? own(subscriptionToken, "id") : subscriptionToken;
 		if (typeof key !== "string") {
 			throw bindingError("events.cancel", "expected a subscription id or the object events.on returned");
 		}
@@ -662,18 +752,19 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 				if (!isPlainObject(options)) {
 					throw bindingError(binding, "options must be an object");
 				}
-				if (options.match !== undefined) {
-					if (!isPlainObject(options.match)) {
+				var wanted = own(options, "match");
+				if (wanted !== undefined) {
+					if (!isPlainObject(wanted)) {
 						throw bindingError(binding, "options.match must be an object of payload keys to values");
 					}
 					match = create(null);
-					var keys = objectKeys(options.match);
+					var keys = objectKeys(wanted);
 					var declared = own(record.entry, "keys");
 					for (var i = 0; i < keys.length; i++) {
 						if (isArray(declared) && indexIn(declared, keys[i]) === -1) {
 							throw bindingError(binding, "match key '" + keys[i] + "' is not one of the payload keys event '" + id + "' declares");
 						}
-						match[keys[i]] = options.match[keys[i]];
+						match[keys[i]] = wanted[keys[i]];
 					}
 				}
 			}
@@ -682,13 +773,13 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 			var subscriptionToken = mutate(function (state) {
 				state.sequence += 1;
 				var issued = "sub-" + state.sequence;
-				state.subscriptions[issued] = { token: issued, event: id, owner: owner, once: once, worker: peer === null ? null : peer.self };
-				append(state.byEvent[id] || (state.byEvent[id] = []), issued);
+				state.subscriptions[issued] = { __proto__: null, token: issued, event: id, owner: owner, once: once, worker: peer === null ? null : peer.self, born: stampIn(state) };
+				append(state.byEvent[id] || (state.byEvent[id] = bareList()), issued);
 				live = state.subscriptions;
 				return issued;
 			});
 			if (peer !== null) forgetCancelled(live);
-			handlers[subscriptionToken] = { handler: handler, match: match };
+			handlers[subscriptionToken] = { __proto__: null, handler: handler, match: match };
 			return freeze({
 				id: subscriptionToken,
 				event: id,
@@ -743,6 +834,9 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 				throw bindingError(binding, "unknown field '" + fields[i] + "' in the event entry");
 			}
 		}
+		var given = create(null);
+		for (var g = 0; g < fields.length; g++) given[fields[g]] = entry[fields[g]];
+		entry = given;
 		if (!isShape(entry.id)) {
 			throw bindingError(binding, "'id' must be an event id (lowercase letters, digits, '.' and '-', starting with a letter); a pattern id may also write a whole '.' segment as <name>");
 		}
@@ -778,7 +872,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 		}
 		var normalized = create(null);
 		for (var f = 0; f < ENTRY_FIELDS.length; f++) {
-			if (entry[ENTRY_FIELDS[f]] !== undefined) normalized[ENTRY_FIELDS[f]] = copy(entry[ENTRY_FIELDS[f]]);
+			if (entry[ENTRY_FIELDS[f]] !== undefined) normalized[ENTRY_FIELDS[f]] = copyBare(entry[ENTRY_FIELDS[f]]);
 		}
 		return normalized;
 	}
@@ -796,10 +890,65 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 					throw bindingError(binding, "event '" + normalized.id + "' is already declared by another owner");
 				}
 				existing.entry = normalized;
+				existing.revised = stampIn(state);
 				return copy(normalized);
 			}
-			append(state.catalogue, { entry: normalized, source: "runtime", party: party });
+			var born = stampIn(state);
+			append(state.catalogue, { __proto__: null, entry: normalized, source: "runtime", party: party, born: born, revised: born });
 			return copy(normalized);
+		});
+	}
+
+	var checkpoints = create(null);
+	var checkpointSequence = 0;
+
+	function checkpointFor(owner) {
+		var party = "mod:" + owner;
+		return view(function (state) {
+			var declared = create(null);
+			for (var i = 0; i < state.catalogue.length; i++) {
+				var record = state.catalogue[i];
+				if (record.party === party) declared[record.entry.id] = { __proto__: null, entry: record.entry, revised: record.revised };
+			}
+			checkpointSequence += 1;
+			checkpoints[checkpointSequence] = { __proto__: null, owner: owner, stamp: state.stamp, declared: declared };
+			return checkpointSequence;
+		});
+	}
+
+	function rollbackTo(checkpoint) {
+		var owner = checkpoint.owner;
+		var party = "mod:" + owner;
+		var since = checkpoint.stamp;
+		return mutate(function (state) {
+			var undone = 0;
+			var tokens = objectKeys(state.subscriptions);
+			for (var i = 0; i < tokens.length; i++) {
+				var subscription = state.subscriptions[tokens[i]];
+				if (subscription.owner === owner && subscription.born > since) {
+					detachIn(state, tokens[i]);
+					undone += 1;
+				}
+			}
+			for (var c = state.catalogue.length - 1; c >= 0; c--) {
+				var record = state.catalogue[c];
+				if (record.party !== party || !(record.revised > since)) continue;
+				var before = checkpoint.declared[record.entry.id];
+				if (record.born > since || before === undefined) {
+					removeAt(state.catalogue, c);
+				} else {
+					record.entry = before.entry;
+					record.revised = before.revised;
+				}
+				undone += 1;
+			}
+			for (var k = state.claims.length - 1; k >= 0; k--) {
+				if (state.claims[k].owner === owner && state.claims[k].born > since) {
+					removeAt(state.claims, k);
+					undone += 1;
+				}
+			}
+			return undone;
 		});
 	}
 
@@ -813,7 +962,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 		state.seeded = true;
 		for (var m = 0; m < manifestEvents.length; m++) {
 			if (isPlainObject(manifestEvents[m]) && typeof manifestEvents[m].id === "string") {
-				append(state.catalogue, { entry: manifestEvents[m], source: "manifest", party: null });
+				append(state.catalogue, { __proto__: null, entry: manifestEvents[m], source: "manifest", party: null });
 			}
 		}
 	});
@@ -885,7 +1034,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 				for (var i = 0; i < state.claims.length; i++) {
 					if (state.claims[i].prefix === prefix) return state.claims[i].owner === caller;
 				}
-				append(state.claims, { prefix: prefix, owner: caller });
+				append(state.claims, { __proto__: null, prefix: prefix, owner: caller, born: stampIn(state) });
 				return true;
 			});
 		},
@@ -969,11 +1118,28 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 			requireToken(given);
 			return declare("declareEvent", entry, "host");
 		},
+		checkpoint: function (given, owner) {
+			requireToken(given);
+			if (typeof owner !== "string") throw new ErrorCtor("xript event bus: a checkpoint names the mod being loaded");
+			return checkpointFor(owner);
+		},
+		rollback: function (given, checkpoint) {
+			requireToken(given);
+			var held = checkpoints[checkpoint];
+			if (!held) return 0;
+			delete checkpoints[checkpoint];
+			return rollbackTo(held);
+		},
+		release: function (given, checkpoint) {
+			requireToken(given);
+			delete checkpoints[checkpoint];
+		},
 		begin: function (given, id, args) {
 			requireToken(given);
 			if (typeof id !== "string" || id.length === 0 || !isConcrete(id) || resolve(id) === null) return -1;
 			sessionSequence += 1;
 			sessions[sessionSequence] = {
+				__proto__: null,
 				snapshot: listenersOf(id),
 				args: isArray(args) ? args : [],
 				index: 0,
@@ -989,7 +1155,7 @@ export const EVENT_BUS_KERNEL = String.raw`(function (host) {
 			requireToken(given);
 			var held = sessions[session];
 			var answered = decodeOutcome(parse(outcome));
-			if (answered.ran) held.results[held.results.length] = { owner: answered.owner, value: answered.value };
+			if (answered.ran) held.results[held.results.length] = { __proto__: null, owner: answered.owner, value: answered.value };
 			held.index += 1;
 		},
 		finish: function (given, session) {

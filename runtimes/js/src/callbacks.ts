@@ -1,11 +1,13 @@
 import type { QuickJSContext, QuickJSAsyncContext, QuickJSHandle } from "quickjs-emscripten-core";
 import { CallbackError, RetainError } from "./errors.js";
-import { installCrossing, readFromQuickJS, releaseCrossing } from "./crossing.js";
+import { installCrossing, readFromQuickJS, readThrown, releaseCrossing } from "./crossing.js";
+import { crossingSite, lostAt } from "./crossing-notices.js";
 import { marshalArgsToQuickJS, safeDispose } from "./marshal.js";
 import { assertUsable, containFault } from "./stack-guard.js";
 import type { PathStep, RetainPositions } from "./retain-positions.js";
 import { RetainedRegistry, type RetainedCallback, type RetainedOptions } from "./retained.js";
 import { registerScopedCallback } from "./retained-handles.js";
+import type { HostClock } from "./host-clock.js";
 
 type Context = QuickJSContext | QuickJSAsyncContext;
 
@@ -67,9 +69,23 @@ export function functionParamViolation(
 }
 
 const TRAMPOLINE_SOURCE = `(function () {
+	var apply = Reflect.apply;
+	var describe = Object.getOwnPropertyDescriptor;
+	var protoOf = Object.getPrototypeOf;
+	var reflectGet = Reflect.get;
+	var shared = [Object.prototype, Array.prototype, protoOf(function () {})];
+	function isShared(target) {
+		return target === shared[0] || target === shared[1] || target === shared[2];
+	}
+	function thenOf(value) {
+		for (var target = value; target !== null && !isShared(target); target = protoOf(target)) {
+			if (describe(target, "then") !== undefined) return reflectGet(target, "then", value);
+		}
+		return undefined;
+	}
 	return function (f, args) {
-		var r = f.apply(undefined, args);
-		if (r !== null && (typeof r === "object" || typeof r === "function") && typeof r.then === "function") return [1];
+		var r = apply(f, undefined, args);
+		if (r !== null && (typeof r === "object" || typeof r === "function") && typeof thenOf(r) === "function") return [1];
 		return [0, r];
 	};
 })()`;
@@ -88,6 +104,8 @@ export interface CallbackSupport {
 	retained: RetainedRegistry | null;
 	/** Builds the errors a binding throws as instances of the sandbox's own error classes. */
 	errors: QuickJSHandle | null;
+	/** Host time not charged to scripts, when the runtime was created with `countHostTime: false`. */
+	hostClock: HostClock | null;
 	dispose(): void;
 }
 
@@ -135,6 +153,7 @@ function installCallbackSupport(context: Context): CallbackSupport {
 		types: undefined,
 		retained: null,
 		errors: null,
+		hostClock: null,
 		dispose() {
 			support.retained?.dispose();
 			if (trampoline.alive) trampoline.dispose();
@@ -149,8 +168,8 @@ function installCallbackSupport(context: Context): CallbackSupport {
  * a callback's return. Functions carry nothing across; a top-level object gains the `name`,
  * `message`, and `stack` a dump gives it. The caller keeps ownership of `handle`.
  */
-export function readResult(context: Context, handle: QuickJSHandle, copyNamed = true): unknown {
-	return readFromQuickJS(context, handle, { copyNamed });
+export function readResult(context: Context, handle: QuickJSHandle, copyNamed = true, site?: string): unknown {
+	return readFromQuickJS(context, handle, { copyNamed, onLost: site === undefined ? undefined : lostAt(context, site) });
 }
 
 /** How one call into a script function ended. Error handles belong to the receiver. */
@@ -162,7 +181,7 @@ export type ScriptCallOutcome =
 
 /** A budget interrupt ends the call as a limit stop; any other sandbox error is the script's own throw. */
 function failedCall(context: Context, error: QuickJSHandle): ScriptCallOutcome {
-	const dumped = context.dump(error) as { name?: string; message?: string } | string | undefined;
+	const dumped = readThrown(context, error) as { name?: string; message?: string } | string | undefined;
 	const info = typeof dumped === "object" && dumped !== null ? dumped : { message: String(dumped) };
 	if (typeof info.message === "string" && info.message.includes("interrupted")) {
 		return { kind: "limit", error };
@@ -181,12 +200,14 @@ export function callScriptFunction(
 	assertUsable(context);
 	const argsHandle = marshalArgsToQuickJS(context, args, binding);
 	support.depth++;
+	const resumeHostClock = support.hostClock?.suspend();
 	let result;
 	try {
 		result = context.callFunction(support.trampoline, context.undefined, fn, argsHandle);
 	} catch (error) {
 		throw containFault(context, error);
 	} finally {
+		resumeHostClock?.();
 		support.depth--;
 		safeDispose(context, argsHandle);
 	}
@@ -202,7 +223,10 @@ export function callScriptFunction(
 		const returned = context.getProp(outcome, 1);
 		try {
 			let stopped: QuickJSHandle | null = null;
-			const value = readFromQuickJS(context, returned, { onStopped: (error) => (stopped = error) });
+			const value = readFromQuickJS(context, returned, {
+				onStopped: (error) => (stopped = error),
+				onLost: lostAt(context, crossingSite.callback(binding)),
+			});
 			if (stopped) return failedCall(context, stopped);
 			return { kind: "returned", value };
 		} finally {
@@ -257,6 +281,7 @@ export class CallbackScope {
 				if (this.fatal) error.dispose();
 				else this.fatal = error;
 			},
+			onLost: lostAt(this.context, crossingSite.argument(this.binding)),
 		});
 	}
 

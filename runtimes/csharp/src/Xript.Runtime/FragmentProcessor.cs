@@ -389,6 +389,14 @@ public sealed class ModInstance
     /// </summary>
     public IReadOnlyList<CommandFill> CommandFills { get; internal set; } = [];
 
+    /// <summary>
+    /// The fills the runtime hands the host untouched, keyed by slot id, each verbatim and in
+    /// declaration order: pure-data and code-renderer fills, anything that is not a role, hook,
+    /// or command fill and does not carry both a string <c>format</c> and a string <c>source</c>.
+    /// </summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<System.Text.Json.JsonElement>> Data { get; internal set; } =
+        new Dictionary<string, IReadOnlyList<System.Text.Json.JsonElement>>();
+
     private readonly List<ModDiagnostic> _diagnostics = [];
 
     /// <summary>
@@ -399,6 +407,12 @@ public sealed class ModInstance
     public IReadOnlyList<ModDiagnostic> Diagnostics => _diagnostics;
 
     internal void AddDiagnostic(ModDiagnostic diagnostic) => _diagnostics.Add(diagnostic);
+
+    /// <summary>
+    /// The names the mod registered in its own export namespace once its entry ran, in
+    /// registration order. Empty for a mod with no entry, or one whose entry did not run.
+    /// </summary>
+    public IReadOnlyList<string> Exports { get; internal set; } = [];
 
     public ModInstance(ModManifest mod, Dictionary<string, string>? fragmentSources)
         : this(mod, fragmentSources, null, null, false, null)

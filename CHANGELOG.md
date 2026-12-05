@@ -1,5 +1,136 @@
 # Changelog
 
+## v0.11.0
+
+The runtimes still failed quietly in too many places. A mod could name an export it never defined, and every later call failed with a generic error. A hook handler could throw and leave nothing behind. A `Set` came out as `{}`, a `var` over a binding vanished, and a promise nobody handled went nowhere. This release makes each of those loud, mostly through new opt-in channels a host can listen on, so the host hears about a failure where it happens instead of three calls later. Along the way, all four runtimes come to agree on what a sandbox looks like, from its globals to its script mode to when queued jobs run. A batch of security holes is closed, and the Rust runtime starts several times faster. The rule from 0.10.0 still holds: nothing changes for an existing host or mod unless it fixes a silent bug, closes a security hole, or moves an outlier runtime onto what the JavaScript runtimes already do.
+
+- **Thirteen things change when you upgrade.** Each is a fix or a catch-up, and each has its own bullet below
+  - Rust and C#: the built-in `events` bus always installs as `events`, even without an `events` catalog, unless the host opts into host events mode
+  - Rust and C#: classic mod entries and `execute` code run in sloppy mode like the JavaScript runtimes, so a mod that threw under strict mode may now load
+  - Rust and C#: a fill to a capability-gated data slot is refused without the capability, where it used to load as an ungated fragment
+  - every runtime: a top-level `var` that assigns over a host binding or a runtime global is refused at load
+  - every runtime: a refused mod load takes back everything it added, including event subscriptions, declarations, and namespace claims
+  - every runtime: the global set is pinned; Rust drops `performance` and `DOMException`, Node drops `WebAssembly`, C# drops `ShadowRealm` and the non-standard `Generator` global, and `queueMicrotask` is present everywhere
+  - JavaScript, Node, and C#: a `data-bind` into a typed prop receives the typed value, not its rendered string
+  - every runtime: jobs a mod entry, export, or retained callback queues run before that call returns, and a host-started hook or event fire runs each handler's continuations before the next handler starts
+  - every runtime: a hook or event handler's promise no longer crosses as `{}`
+  - Node: values leaving the sandbox are plain data, so a class instance arrives without its methods and getters
+  - Rust and C#: an `Error` result carries its `name`, `message`, and `stack`
+  - every runtime: a value that can't cross is reported once per crossing site through the console handler
+  - the manifest schemas move to `$id` v0.11
+- **A host can refuse a mod whose fills name a missing export.** Before 0.10.1 a host could read the export registry after loading a mod and catch a handler name the mod's script never defined; 0.10.1 moved that registry out of the sandbox's reach and gave hosts no public way to read it. Now the runtime does the check itself once the entry runs: `exportRefs: "throw" | "report"` in `@xriptjs/runtime` and `@xriptjs/runtime-node`, `RuntimeOptions::export_refs` in `xript-runtime`, and `RuntimeOptions.ExportRefs` in `Xript.Runtime`
+  - `throw` fails the load naming the mod and every missing export; `report` records one `missing-export` diagnostic per reference, with its slot, export, field, and fragment
+  - it covers fragment handlers (and the deprecated `events[]` form), hook fills, command fills, and the deprecated `fragments[]` surface; role `fns` aren't checked, because they may name a plain global function
+  - left unset, loading works as before, and the first dangling reference raises a new deprecation code, `unchecked-export-ref`, naming the mod and export
+  - the check is skipped when the entry didn't run
+- **A mod's exports are readable.** `ModInstance.exports` (`exports()` in Rust, `Exports` in C#) lists the names a mod registered, in registration order
+- **A refused load leaves nothing behind.** A mod refused at load, by `exportRefs: "throw"` or by an entry that threw, kept the hook handlers, subscriptions, exports, and retained callbacks its entry had already set up, and the host had no handle to remove them. Every runtime now takes all of it back, along with any event declarations and namespace claims the mod made. The shared event-bus kernel gains a checkpoint and rollback, so a refused reload of a mod whose name is already live removes only what the refused load added, and any event it re-declared goes back to the live mod's version
+- **Data fills reach Rust and C# hosts, behind their gate.** A fill to a data slot (one that isn't a fragment, role, hook, or command slot) loaded on Rust and C# as a fragment with no source and skipped the slot's `capability`. They now classify it the way the JavaScript runtimes do, refuse an ungranted mod with the same message, and keep the fill on a new `ModInstance.data` (`data` in Rust, `Data` in C#) keyed by slot id. On Rust, fragment fills still gate on `load_mod`'s per-load grant set and every other fill kind on the runtime's set; the Rust README spells out the split
+- **A function declared twice is reported.** A classic entry that declares one top-level `function` twice loads as before, with the later one answering every call, and now raises a `duplicate-declaration` warning naming the function and its lines. All four runtimes find it with one shared top-level scanner, so a function nested inside another never counts
+- **A top-level `var` over a binding is refused.** `var timing = 3`, where `timing` is a host binding, loaded silently on the JavaScript runtimes and left `timing` as the binding, so the mod failed later, far from the cause. Every runtime now refuses the load and names the binding, wherever the `var` sits outside a function: blocks, declaration lists, destructuring, and `for` heads included. The same goes for the runtime's own globals (`console`, `events`, `xript`, and `hooks`), with a message that says so
+- **Every runtime runs a classic entry the same way.** Rust and C# ran classic entries, `execute` code, and Rust's compiled scripts in strict mode, so an implicit global like `a = 1` threw only there. They now run sloppy, like the JavaScript runtimes; module entries stay strict everywhere. `spec/script-mode-tests.json` pins the difference
+- **The CommonJS check stops refusing ordinary code.** A member call named `require` (`quest.require("a")`, `?.require(`, and whitespace between the `.` and `require`) no longer refuses a mod as CommonJS, in all four runtimes and in `@xriptjs/validate`. The JavaScript runtimes now skip strings and comments the way Rust always did, so `'require('` in a string loads, and they catch `exports[...] =` too. C# no longer refuses a mod that only reads `exports.x`. Every scanner now reads template `${…}` substitutions as code and recognizes regex literals, so a quote inside a regex no longer hides the code after it. A bare `require(` is still refused everywhere
+- **Every sandbox promises the same globals.** `spec/bindings.md` lists the globals a sandbox promises, and `spec/globals-tests.json` holds all four runtimes to a closed list
+  - promised: the ECMAScript built-ins every supported engine has, plus `console`, `hooks`, `events`, `xript`, and the host's binding roots
+  - engine-dependent, not promised: newer language built-ins an engine happens to carry, such as `WeakRef`, `FinalizationRegistry`, `Iterator`, `Float16Array`, `Atomics`, and `SharedArrayBuffer`; feature-test them
+  - `queueMicrotask` is present in every runtime, from one shared implementation
+  - `performance` is gone from Rust (its clock started at the sandbox's birth and compared with nothing the host hands out), along with `DOMException`; `WebAssembly` is gone from Node. A mod that needs the time asks the host for it
+  - `eval` and `Function` are present everywhere and throw a `TypeError` when called; Rust and C# had no `eval` at all, and reading `Function` threw
+- **The built-in `events` bus installs the same way everywhere.** Rust and C# installed it only when the manifest declared an `events` catalog, a compatibility rule from 0.10.0; now they install it like the JavaScript runtimes do, raising `binding-shadows-builtin` when it replaces a host's binding. A host that runs its own bus keeps it with host events mode (`hostEvents`, `host_events`, `HostEvents`)
+- **A host hears a handler that throws.** Every runtime swallowed a throwing hook handler, hook fill, `events` subscriber, or fragment lifecycle handler, and nothing reported it, so a capability refusal thrown inside a hook just vanished. New opt-in sink: `onHookError` (`on_hook_error`, `OnHookError`), called once per swallowed failure with `{ kind, id, phase, mod, name, message, stack }`. Fire results don't change, a throwing sink changes nothing, and with no sink installed the runtime never even reads the thrown value. `spec/hook-error-tests.json` holds the cases
+  - `spec/hooks.md` said handler errors were wrapped and logged to the console; no runtime did that, and the section now describes what they actually do
+- **A host hears an unhandled rejection.** New opt-in sink: `onUnhandledRejection` (`on_unhandled_rejection`, `OnUnhandledRejection`), called with the mod and the formatted reason for a rejection still unhandled when the call that queued it returns. `spec/rejection-tests.json` holds the cases
+  - Rust and C# attribute the mod; Rust also checks at `idle()`, since an async-mode binding can reject after its call returned
+  - a rejection a mod's entry leaves behind is reported when the load returns
+  - Node routes it through its existing rejection containment, with `mod` and `stack` null
+  - the QuickJS-WASM build behind `@xriptjs/runtime` can't track rejections, so there the option warns once at creation and the sink never fires
+- **A handler's promise is awaited or reported, never `{}`.** A hook handler or `events` subscriber returning a promise crossed as `{}` in every runtime
+  - new `fireHookAsync` and `emitAsync` in `@xriptjs/runtime` and `@xriptjs/runtime-node`, plus `FireHookAsync` and `EmitAsync` in C#, await each handler's promise; Rust's `fire_hook_async` now awaits too
+  - the sync `fireHook` and `emit` on the JavaScript runtimes can't settle a promise, so they answer `undefined` and report an `AsyncHandlerError` to `onHookError`
+  - Rust and C# settle the promise on a sync fire, once queued jobs have run, as they already did for `execute`
+  - a handler's promise still pending once the job queue has drained, with no async host work outstanding, reads as `undefined` and is reported everywhere, so no fire waits forever on a promise nothing will settle
+- **Values that can't cross say so.** A `Map`, `Set`, `WeakMap`, typed array, `ArrayBuffer`, `RegExp`, nested promise, or similar value crossed out of the sandbox as `{}` with nothing said, so the next consumer's `.has` failed and looked like a missing global. Each runtime now writes one warning per crossing site through the host's console handler, naming the type and the binding, export, hook, or event, and all four runtimes name the same type. `spec/marshal-out-tests.json` has the cases
+  - a binding answer that can't be delivered, such as a callback whose call has ended, is reported too; on the JavaScript runtimes so is a class instance that loses its methods
+  - a host with no console handler hears nothing, and `Date`, `Error`, and plain class instances going out aren't reported
+- **Node hands the host plain data.** `@xriptjs/runtime-node` passed the script's own objects to the host, so a class instance kept its live methods and getters, and reading one property could run mod code with no budget. Everything leaving the sandbox now crosses as plain data, the way it does in `@xriptjs/runtime`: getters run once inside the sandbox under its limit, methods stay behind, and a getter or `toJSON` that loops forever ends the call with `ExecutionLimitError` instead of hanging the host
+- **An `Error` result keeps its message.** An error returned from `execute`, an export, a hook, or an event reached a Rust or C# host as `{}`; it now carries `name`, `message`, and `stack`, as on the JavaScript runtimes. Nested errors still cross as `{}` everywhere
+- **A typed prop gets a typed value.** A `data-bind` into a prop whose declared types leave out `string` received the rendered string on `@xriptjs/runtime`, `@xriptjs/runtime-node`, and C#: an array prop got `"[object Object]"` and a number prop `"0.62"`. It now receives the value itself when that value matches the declared type, as Rust already did, on the first bind and on every update
+  - a value that doesn't match still gets the rendered string, and string-typed and untyped props don't change
+  - Rust now drops `__proto__`, `constructor`, and `prototype` keys from a bound object at every depth, as the JavaScript runtimes do
+  - `routePropValue` and `routePropValueDetailed` take an optional typed value, C# gains a matching `RoutePropValueDetailed` overload, and `@xriptjs/sanitize` exports `matchesJsonType`
+- **Fragment lifecycle handlers are typed as they're called.** Every runtime calls `mount`, `unmount`, `update`, `suspend`, and `resume` handlers with `(bindings, fragment)`, but `typegen` and the docs showed a one-argument form for four of them, so a TypeScript mod received the bindings where it expected the fragment. `typegen` output and the docs now show both arguments. Rust now passes `undefined` for missing bindings, where it passed `{}`
+- **A continuation belongs to the mod that queued it.** In every runtime, code after an `await` ran with no caller, so a binding it called saw `mod_id: None` and a host that ties registrations to the mod making them attributed them to nobody. `spec/caller-continuation-tests.json` holds the cases
+  - jobs a mod entry, export, or retained callback queues now run inside its frame before the call returns, where they used to run at some later host call
+  - an async binding that settles after its call returned resumes its caller under that caller's frame
+  - a hook or event fire the host starts runs each handler's continuations before the next handler starts, the way browsers run microtasks after each listener; when a script starts the fire, the runtime queues a marker before another mod's handler runs, and every job queued behind it runs as no mod, so a handler's `await` can never act as the mod that emitted
+  - Node gets the same attribution through `AsyncLocalStorage`, and its `loadModAsync` now settles an entry's continuations under the mod before it returns; the synchronous `loadMod` can't, unless the runtime has `budgetContinuations`
+- **Host time can stay off a mod's clock.** A host binding that took 6 seconds of its own work spent the calling script's 5-second budget, so the next callback into that runtime stopped at once while the binding reported success. A retained async call awaiting a slow binding also failed with a limit even though its script ran for milliseconds. Opt in with `countHostTime: false` (JavaScript, Node), `host_time: HostTime::Excluded` (Rust), or `CountHostTime = false` (C#) to leave out time spent inside a host binding and time parked on an async binding; a runaway script is still stopped. `spec/host-time-tests.json` holds the cases
+  - Node's `vm` timeout can't pause, so there the option is accepted and changes nothing; Node already never counted parked time
+- **A runaway continuation stops at its limit.** A runaway `.then` continuation ran outside any budget in `@xriptjs/runtime`'s `executeAsync` and hung the host; it now stops with `ExecutionLimitError`. `spec/escape-tests.json` gains a continuations section that all four runtimes run
+  - Node runs continuations on the host's own microtask queue, outside its `vm` timeout, so there a runaway continuation still blocks the host unless the host opts into `budgetContinuations: true`, which gives each sandbox its own job queue inside the timeout
+  - that option stays opt-in because a process with `async_hooks` active (APM agents, the test runner) aborts when a continuation is stopped; `spec/execution.md` covers both limits
+  - it needs `AsyncContextFrame`, the default from Node 24 and opt-in on Node 22 with `--experimental-async-context-frame`, and a runtime asking for it without one is refused at creation
+- **Security fixes.**
+  - C#: removed Jint's global `ShadowRealm`, which evaluated strings and whose inner realm had working `eval` and `Function`
+  - C#: removed Jint's non-standard global `Generator`, the generator-function constructor, through which `Generator('...')` compiled strings
+  - `@xriptjs/runtime`: reading a value from the sandbox in bulk ran setters a mod had planted on `Array.prototype` and `Object.prototype`, so mod code ran during a host call; every such read now goes value by value and runs no script, and `spec/isolation-tests.json` holds all four runtimes to it
+  - `@xriptjs/runtime-node`: the runtime called exports through a fixed global, so a mod could define it first and capture or replace every later export call; calls now go through randomly named globals that change if taken
+  - `@xriptjs/runtime-node`: reading a thrown error's fields ran a mod's getters; it now reads only the fields the error holds as data
+  - `@xriptjs/runtime`: an `execute` result was read after the call's time limit lifted, so a hostile getter could run unbounded; it's now read under its own limit
+  - `@xriptjs/runtime`: awaiting a mod's promise went through whatever `Promise.prototype.then` was installed, so one mod could answer another mod's async export or hook with its own value, or hang the host; the runtime now reads promise state straight from the engine and runs nothing a mod planted
+  - Node, Rust, and C#: settling a mod's promise read its `constructor`, so a getter another mod planted there ran inside the host call or hung it; that read is shielded now, and Rust's reads of an error's fields no longer run accessors planted on `Object.prototype`
+  - every runtime: its own property descriptors were plain object literals, so a mod that planted `get`, `set`, `value`, or the other descriptor fields as accessors on `Object.prototype` ran its code inside another mod's operations or broke them, and on Node a throwing one made V8 abort the host process; every in-sandbox descriptor now has a null prototype, and on Node 22.8 and 20.18 or later the context's global is created without an interceptor (`vm.constants.DONT_CONTEXTIFY`)
+  - every runtime: its own sandbox code read absent fields through the shared prototypes, so a mod that planted a `toJSON`, `then`, `apply`, `prepareStackTrace`, or another name the internals read ran its code during another mod's call; `spec/isolation-tests.json` plants every name the internals read
+    - internal records are null-prototype, and mod-supplied fields are read as own properties
+    - a `toJSON` or `then` inherited from `Object.prototype`, `Array.prototype`, or the function prototype counts as absent when a value crosses to the host
+    - Node's sandbox keeps its own locked `Error.prepareStackTrace`
+  - C#: `XriptRuntime.Create` ran its own setup scripts under the mod's `timeout_ms`, so a small limit or a slow machine threw a raw `System.TimeoutException` out of construction; construction is no longer subject to the limit
+  - C#: module entries and fragment lifecycle fires ran without a call budget, and export invokes let raw recursion and memory exceptions out; every public entry point now runs budgeted and maps every limit to `ExecutionLimitException`
+  - C#: a catastrophic regex ran about 10 seconds whatever the budget; it now stops close to the widest budget a slot can ask for
+  - Rust: on an async-mode runtime, a continuation that outlived its call ran during `idle()` with no budget and could hang the host; every job `idle()` runs now has its own limit
+  - a value a mod throws or returns as a Proxy still runs its traps while the host reads it, because no engine can detect a Proxy from outside; those reads run under the call's limit
+- **The Rust runtime starts several times faster.** Bare `create_runtime` went from about 3.0 ms to 0.5 ms, a 3,000-binding manifest from 22 ms to 6 ms, and 4 ms when the parsed manifest is shared through `with_shared`
+  - the runtime's own sandbox scripts compile to bytecode once per process
+  - binding names are interned through a hash map instead of a list scan
+  - namespaces freeze natively as they're built
+  - `xript.has` answers from a native set
+  - `Binding` deserializes about 2 to 3 times faster
+  - a manifest read directly with `serde_json::from_str::<Manifest>` now lets the last duplicate key win inside a binding, matching `create_runtime`
+- **Rust hosts can cache compiled scripts.** New `compile`, `compile_async`, `execute_compiled`, `execute_compiled_within`, `execute_compiled_async`, and `execute_compiled_within_async` on `XriptRuntime`, plus `XriptError::CompiledScript`. A cached script runs about 6 times faster than from source: 49 ms against 313 ms for a 6 MB script
+  - the bytes carry an envelope naming the runtime version, QuickJS version, architecture, and bytecode format, with a checksum; anything from another build, truncated, or damaged is refused before QuickJS reads it
+  - compiled code runs under every restriction source does: budgets, cancellation, caller identity, sealed globals, locked constructors
+  - QuickJS bytecode is unsafe to load from untrusted bytes, so this is for a host's own scripts only, and mod loading only ever reads source
+- **Smaller fixes.**
+  - Rust: a callback running in one runtime no longer makes another runtime on the same thread refuse its async bindings
+  - Rust: plain data shaped like a callback marker that no runtime issued stays data instead of arriving as `undefined`
+  - Rust: a throwing fragment handler stops only itself instead of failing the whole `fire_fragment_hook` call
+  - Rust: the pool's shared-bus path runs each handler's continuations before the next, like the main path
+  - Rust: `fire_hook`'s doc said an object payload spreads by the hook's declared params; it spreads its values in key order, and the doc says so now
+  - C#: a limit or cancellation inside a hook fill is reported to `OnHookError`
+  - C#: a classic entry's completion value is no longer read, so an entry ending in a rejected promise loads and the rejection is reported, as on the other runtimes
+  - every runtime: a hook fill that throws or rejects reaches the handler-failure sink with its own `name`, `message`, and `stack`, where Rust and C# used to report their own exception type with no stack
+- **The manifest schemas move to `$id` v0.11**, with v0.10 frozen under `spec/history`, and `xript guide` topics carry 0.11 notes
+
+### Test counts
+
+| package | before | after |
+| --- | --- | --- |
+| `@xriptjs/sanitize` | 960 | 971 |
+| `@xriptjs/runtime` | 3136 | 3656 |
+| `@xriptjs/runtime-node` | 2184 | 2524 |
+| `@xriptjs/validate` | 576 | 590 |
+| `@xriptjs/typegen` | 221 | 222 |
+| `@xriptjs/docgen` | 193 | 193 |
+| `@xriptjs/init` | 55 | 55 |
+| `@xriptjs/cli` | 136 | 136 |
+| `xript-runtime` | 635 | 690 |
+| `xript-tree` | 22 | 22 |
+| `xript-expr` | 19 | 19 |
+| `xript-ratatui` | 60 | 60 |
+| `xript-wiz` | 38 | 38 |
+| `Xript.Runtime` | 2673 | 3054 |
+| **total** | **10908** | **12230** |
+
 ## v0.10.2
 
 0.10.1 sealed `events` and every host binding once a runtime is built, and that seal is what stops one mod from rewriting what another mod calls. It also shut the only door a host with its own event bus had for handing that bus to mods: swapping it in over the built-in `events` after construction is now ignored on the JavaScript runtimes and throws on Rust. This release gives that host a supported way in, opt-in and identical across all four runtimes. A host that doesn't ask for it sees no change.

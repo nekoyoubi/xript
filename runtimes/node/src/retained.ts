@@ -169,6 +169,8 @@ export interface RetainedRecord {
 	readonly registry: RetainedRegistry;
 	readonly handle: RetainedCallback;
 	released: boolean;
+	/** The order it was retained in, for {@link RetainedRegistry.releaseOwnerSince}. */
+	readonly sequence: number;
 }
 
 /** Every live handle in the process, so one passed to the wrong runtime is recognized and refused. */
@@ -181,6 +183,7 @@ export type RetainedInvoker = (record: RetainedRecord, args: unknown[]) => unkno
 export class RetainedRegistry {
 	private readonly byFunction = new Map<ScriptFunction, Map<string | null, RetainedRecord>>();
 	private count = 0;
+	private retainedCount = 0;
 
 	constructor(
 		private readonly limit: number,
@@ -212,7 +215,8 @@ export class RetainedRegistry {
 			},
 			binding,
 		});
-		const record: RetainedRecord = { fn, owner, binding, registry, handle, released: false };
+		this.retainedCount++;
+		const record: RetainedRecord = { fn, owner, binding, registry, handle, released: false, sequence: this.retainedCount };
 		recordsByHandle.set(handle, record);
 		let owners = this.byFunction.get(fn);
 		if (!owners) {
@@ -240,6 +244,22 @@ export class RetainedRegistry {
 		for (const owners of this.byFunction.values()) {
 			const record = owners.get(mod);
 			if (record) records.push(record);
+		}
+		for (const record of records) this.release(record);
+		return records.length;
+	}
+
+	/** How many callbacks have been retained so far, for {@link releaseOwnerSince}. */
+	mark(): number {
+		return this.retainedCount;
+	}
+
+	/** Releases the callbacks `mod` supplied after `mark` was taken, returning how many. */
+	releaseOwnerSince(mod: string, mark: number): number {
+		const records: RetainedRecord[] = [];
+		for (const owners of this.byFunction.values()) {
+			const record = owners.get(mod);
+			if (record && record.sequence > mark) records.push(record);
 		}
 		for (const record of records) this.release(record);
 		return records.length;

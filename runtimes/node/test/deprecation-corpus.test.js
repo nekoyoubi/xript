@@ -21,9 +21,16 @@ function notices(entry) {
 	const seen = [];
 	const runtime = createRuntime(entry.manifest, {
 		hostBindings: hostFor(entry.provided),
+		exportRefs: entry.exportRefs,
 		onDeprecation: (notice) => seen.push({ ...notice }),
 	});
-	runtime.dispose();
+	try {
+		for (const mod of entry.mods ?? []) {
+			runtime.loadMod(mod.manifest, { fragmentSources: mod.sources });
+		}
+	} finally {
+		runtime.dispose();
+	}
 	return seen;
 }
 

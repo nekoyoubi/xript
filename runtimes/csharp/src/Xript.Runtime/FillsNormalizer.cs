@@ -19,7 +19,9 @@ public sealed record HookFillDecl(string Hook, string Handler, string Mod);
 /// contribution model, typed by each target slot's <c>accepts</c>: a
 /// fragment-format fill becomes a fragment declaration, a role fill becomes a
 /// provider role, an event/hook fill becomes an export-backed hook handler, a
-/// command fill becomes an invocable action. A
+/// command fill becomes an invocable action, and any other fill is data handed to the host
+/// as is. Every kind but a fragment is refused here when the slot's capability is not
+/// granted; a fragment's gate is checked with the rest of its declaration. A
 /// mod that mixes <c>fills</c> with the deprecated
 /// <c>fragments</c>/<c>contributions</c> surfaces is rejected rather than
 /// silently double-contributing.
@@ -27,17 +29,25 @@ public sealed record HookFillDecl(string Hook, string Handler, string Mod);
 /// <remarks>
 /// The reserved accepts are matched in a fixed order — role, hook, command — ahead of the
 /// fragment sniff, so a slot listing more than one kind reads the same way in every runtime.
+/// A fill is a fragment only when it carries both a string <c>format</c> and a string
+/// <c>source</c>; everything else that reaches the sniff is data.
 /// </remarks>
 internal static class FillsNormalizer
 {
-    internal static (string NormalizedJson, List<HookFillDecl> HookFills, List<CommandFill> CommandFills) Normalize(
+    internal sealed record Normalized(
+        string NormalizedJson,
+        List<HookFillDecl> HookFills,
+        List<CommandFill> CommandFills,
+        Dictionary<string, List<JsonElement>> DataFills);
+
+    internal static Normalized Normalize(
         string modManifestJson,
         IReadOnlyList<Slot> slots,
         HashSet<string> granted)
     {
         var root = JsonNode.Parse(modManifestJson);
         if (root is not JsonObject obj || !obj.ContainsKey("fills"))
-            return (modManifestJson, [], []);
+            return new(modManifestJson, [], [], []);
 
         if (obj.ContainsKey("fragments") || obj.ContainsKey("contributions"))
             throw new ModManifestValidationException([
@@ -57,6 +67,7 @@ internal static class FillsNormalizer
         var provides = new JsonArray();
         var hookFills = new List<HookFillDecl>();
         var commandFills = new List<CommandFill>();
+        var dataFills = new Dictionary<string, List<JsonElement>>(StringComparer.Ordinal);
 
         foreach (var (slotId, entriesNode) in fillMap.ToList())
         {
@@ -126,13 +137,24 @@ internal static class FillsNormalizer
                     }
                     commandFills.Add(command);
                 }
-                else
+                else if (IsFragmentFill(fill))
                 {
                     var fragment = new JsonObject { ["id"] = $"{slotId}-fill-{index}" };
                     foreach (var (key, val) in fill.ToList())
                         fragment[key] = val?.DeepClone();
                     fragment["slot"] = slotId;
                     fragments.Add(fragment);
+                }
+                else
+                {
+                    if (gateDenied)
+                    {
+                        issues.Add(new ValidationIssue(prefix, $"slot '{slotId}' requires capability '{slot.Capability}'"));
+                        continue;
+                    }
+                    if (!dataFills.TryGetValue(slotId, out var list))
+                        dataFills[slotId] = list = [];
+                    list.Add(JsonDocument.Parse(fill.ToJsonString()).RootElement.Clone());
                 }
             }
         }
@@ -145,6 +167,11 @@ internal static class FillsNormalizer
         if (provides.Count > 0)
             obj["contributions"] = new JsonObject { ["provides"] = provides };
 
-        return (obj.ToJsonString(new JsonSerializerOptions { WriteIndented = false }), hookFills, commandFills);
+        return new(obj.ToJsonString(new JsonSerializerOptions { WriteIndented = false }), hookFills, commandFills, dataFills);
     }
+
+    /// <summary>A fill is a fragment exactly when it carries both a string <c>format</c> and a string <c>source</c>.</summary>
+    private static bool IsFragmentFill(JsonObject fill) =>
+        fill["format"] is JsonValue format && format.GetValueKind() == JsonValueKind.String
+        && fill["source"] is JsonValue source && source.GetValueKind() == JsonValueKind.String;
 }

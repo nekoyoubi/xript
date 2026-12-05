@@ -183,71 +183,67 @@ fn namespace_view<'a>(supplied: &Supplied<'a>) -> HostNsView<'a> {
     }
 }
 
-/// Every binding the manifest declares that `host_bindings` does not supply, fully
-/// qualified and sorted.
-///
-/// A declared-but-unsupplied binding still installs — as a stub that throws when a mod
-/// calls it — so the manifest and the host's actual wiring could disagree indefinitely
-/// with nothing to catch it. A mod author reads the manifest, ships against a binding
-/// that is documented and absent, and the failure lands on a user. An optional binding
-/// the host omits is not drift, and neither is anything beneath an optional namespace
-/// the host omits.
-pub fn missing_binding_names(manifest: &Manifest, host_bindings: &HostBindings) -> Vec<String> {
-    let mut missing = Vec::new();
-    if let Some(bindings) = manifest.bindings.as_ref() {
-        for (name, binding) in bindings {
-            collect_missing(host_bindings, binding, top_level(host_bindings, name), name, &mut missing);
-        }
-    }
-    missing.sort();
-    missing
+/// What one walk of the manifest against the host's bindings finds.
+pub(super) struct Presence {
+    /// Every binding the manifest declares that the host does not supply,
+    /// fully qualified and sorted.
+    ///
+    /// A declared-but-unsupplied binding still installs — as a stub that throws when a mod
+    /// calls it — so the manifest and the host's actual wiring could disagree indefinitely
+    /// with nothing to catch it. A mod author reads the manifest, ships against a binding
+    /// that is documented and absent, and the failure lands on a user. An optional binding
+    /// the host omits is not drift, and neither is anything beneath an optional namespace
+    /// the host omits.
+    pub(super) missing: Vec<String>,
+    /// Every declared binding path this host provides, for `xript.has`. A
+    /// namespace counts when the host supplies it; its members count on their
+    /// own. It uses the drift rule, so `has` never claims a binding `missing`
+    /// reports: a function-declared member supplied as an eager value is
+    /// neither.
+    pub(super) provided: HashSet<String>,
 }
 
-fn collect_missing(host: &HostBindings, binding: &Binding, supplied: Supplied<'_>, path: &str, out: &mut Vec<String>) {
+pub(super) fn presence(manifest: &Manifest, host_bindings: &HostBindings) -> Presence {
+    let mut found = Presence { missing: Vec::new(), provided: HashSet::new() };
+    if let Some(bindings) = manifest.bindings.as_ref() {
+        for (name, binding) in bindings {
+            collect_presence(host_bindings, binding, top_level(host_bindings, name), name, true, &mut found);
+        }
+    }
+    found.missing.sort();
+    found
+}
+
+/// Records `binding` at `path` as missing or provided, and its members with
+/// it. A member counts as provided only beneath a provided namespace.
+fn collect_presence(
+    host: &HostBindings,
+    binding: &Binding,
+    supplied: Supplied<'_>,
+    path: &str,
+    parent_provided: bool,
+    found: &mut Presence,
+) {
     if omits(binding, &supplied) {
         return;
+    }
+    let supplied_here = supplies_for_drift(binding, &supplied);
+    let provided = parent_provided && supplied_here;
+    if provided {
+        found.provided.insert(path.to_string());
     }
     match binding {
         Binding::Namespace(ns) => {
             let view = namespace_view(&supplied);
             for (name, child) in &ns.members {
                 let child_path = format!("{path}.{name}");
-                collect_missing(host, child, member(host, &view, name, &child_path), &child_path, out);
+                collect_presence(host, child, member(host, &view, name, &child_path), &child_path, provided, found);
             }
         }
         _ => {
-            if !supplies_for_drift(binding, &supplied) {
-                out.push(path.to_string());
+            if !supplied_here {
+                found.missing.push(path.to_string());
             }
-        }
-    }
-}
-
-/// Every declared binding path this host provides, for `xript.has`. A namespace
-/// counts when the host supplies it; its members count on their own. It uses
-/// the drift rule, so `has` never claims a binding `missing_binding_names`
-/// reports: a function-declared member supplied as an eager value is neither.
-fn provided_binding_paths(manifest: &Manifest, host_bindings: &HostBindings) -> Vec<String> {
-    let mut provided = Vec::new();
-    if let Some(bindings) = manifest.bindings.as_ref() {
-        for (name, binding) in bindings {
-            collect_provided(host_bindings, binding, top_level(host_bindings, name), name, &mut provided);
-        }
-    }
-    provided.sort();
-    provided
-}
-
-fn collect_provided(host: &HostBindings, binding: &Binding, supplied: Supplied<'_>, path: &str, out: &mut Vec<String>) {
-    if !supplies_for_drift(binding, &supplied) {
-        return;
-    }
-    out.push(path.to_string());
-    if let Binding::Namespace(ns) = binding {
-        let view = namespace_view(&supplied);
-        for (name, child) in &ns.members {
-            let child_path = format!("{path}.{name}");
-            collect_provided(host, child, member(host, &view, name, &child_path), &child_path, out);
         }
     }
 }
@@ -255,25 +251,26 @@ fn collect_provided(host: &HostBindings, binding: &Binding, supplied: Supplied<'
 /// Installs `xript.has(path)` over the paths this host provides. The set lives
 /// in a closure the script cannot reach, and `has` is a non-writable property,
 /// so a mod can neither forge presence nor replace the probe.
-pub(super) fn install_probe(ctx: &Ctx<'_>, manifest: &Manifest, host_bindings: &HostBindings) -> Result<()> {
-    let paths = serde_json::to_string(&provided_binding_paths(manifest, host_bindings))
-        .map_err(|e| XriptError::Engine(e.to_string()))?;
-    let script = format!(
-        r#"(function (paths) {{
-            var known = Object.create(null);
-            for (var i = 0; i < paths.length; i++) known[paths[i]] = true;
-            var has = function has(path) {{ return typeof path === "string" && known[path] === true; }};
-            var ns = globalThis.xript;
-            if (ns === null || typeof ns !== "object") {{ ns = {{}}; globalThis.xript = ns; }}
-            Object.defineProperty(ns, "has", {{ value: has, enumerable: true, writable: false, configurable: false }});
-        }})({paths});"#
-    );
-    ctx.eval::<(), _>(script.as_str())
-        .map_err(|e| XriptError::Engine(e.to_string()))
+pub(super) fn install_probe(ctx: &Ctx<'_>, provided: HashSet<String>) -> Result<()> {
+    let engine = |e: rquickjs::Error| XriptError::Engine(e.to_string());
+    let known = Function::new(ctx.clone(), move |path: rquickjs::String<'_>| {
+        path.to_string().is_ok_and(|path| provided.contains(&path))
+    })
+    .map_err(engine)?;
+    let install: Function = crate::bytecode::eval_internal(ctx, INSTALL_PROBE).map_err(engine)?;
+    install.call::<_, ()>((known,)).map_err(engine)
 }
+
+const INSTALL_PROBE: &str = r#"(function (known) {
+    var has = function has(path) { return typeof path === "string" && known(path); };
+    var ns = globalThis.xript;
+    if (ns === null || typeof ns !== "object") { ns = {}; globalThis.xript = ns; }
+    Object.defineProperty(ns, "has", { __proto__: null, value: has, enumerable: true, writable: false, configurable: false });
+})"#;
 
 const DEFINE_ACCESSOR: &str = r#"(function (target, key, get, set, name) {
     Object.defineProperty(target, key, {
+        __proto__: null,
         get: function () { return get(); },
         set: set ? function (value) { set(value); } : function () { throw new TypeError(name + " is read-only: the host declares no setter"); },
         enumerable: true,
@@ -309,8 +306,7 @@ pub(super) fn install_accessor<'js>(
                 .into_value()
         }
     };
-    let define: Function = ctx
-        .eval(DEFINE_ACCESSOR)
+    let define: Function = crate::bytecode::eval_internal(ctx, DEFINE_ACCESSOR)
         .map_err(|e| XriptError::Engine(e.to_string()))?;
     define
         .call::<_, ()>((target.clone(), key, getter, setter, full_name))

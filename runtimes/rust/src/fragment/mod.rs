@@ -822,6 +822,22 @@ fn bind_target(profile: &FormatProfile, element: &FragmentElement) -> String {
     }
 }
 
+/// A bound value as a prop holds it: object keys that name a prototype slot are
+/// dropped at every depth, as they are from an authored prop.
+fn without_forbidden_keys(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(without_forbidden_keys).collect()),
+        Value::Object(members) => Value::Object(
+            members
+                .iter()
+                .filter(|(key, _)| !tree::FORBIDDEN_PROP_NAMES.contains(&key.as_str()))
+                .map(|(key, member)| (key.clone(), without_forbidden_keys(member)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// Routes a bound value into a prop through whatever sink that prop declares,
 /// so a binding can never write past the sanitization the source went through.
 fn route_prop_value(
@@ -847,7 +863,7 @@ fn route_prop_value(
                 && !types.iter().any(|candidate| candidate == "string")
                 && tree::matches_json_type(typed, types)
             {
-                return Ok(typed.clone());
+                return Ok(without_forbidden_keys(typed));
             }
             return Ok(Value::String(value.to_string()));
         }
@@ -878,16 +894,32 @@ pub struct ModInstance {
     pub version: String,
     pub fragments: Vec<FragmentInstance>,
     pub provides: Vec<crate::manifest::ProviderRole>,
+    /// Data fills keyed by slot id: every fill of a slot that is none of
+    /// role, hook, command or fragment, carried verbatim in declaration order.
+    pub data: HashMap<String, Vec<serde_json::Value>>,
     /// Findings raised while loading this mod, in the order they were raised:
-    /// fragment declarations first, then the entry. Under
+    /// fragment declarations first, then the entry, then the export
+    /// references the entry left dangling. Under
     /// [`EntryErrorPolicy::Report`](crate::EntryErrorPolicy::Report), an entry
     /// that did not run is recorded here instead of returned as an error.
     pub diagnostics: Vec<crate::mod_load::ModDiagnostic>,
+    exports: Vec<String>,
 }
 
 impl ModInstance {
     pub fn update_bindings(&self, data: &serde_json::Value) -> Vec<FragmentResult> {
         self.fragments.iter().map(|f| f.get_content(data)).collect()
+    }
+
+    /// The names the mod registered in its own export namespace once its
+    /// entry ran, in registration order. Empty for a mod with no entry, or one
+    /// whose entry did not run.
+    pub fn exports(&self) -> &[String] {
+        &self.exports
+    }
+
+    pub(crate) fn set_exports(&mut self, exports: Vec<String>) {
+        self.exports = exports;
     }
 }
 
@@ -934,7 +966,9 @@ pub fn create_mod_instance(
         version: mod_manifest.version.clone(),
         fragments,
         provides,
+        data: HashMap::new(),
         diagnostics,
+        exports: Vec::new(),
     })
 }
 
@@ -974,6 +1008,9 @@ pub struct NormalizedFills {
     pub manifest_json: String,
     pub hook_fills: Vec<HookFillDecl>,
     pub command_fills: Vec<crate::commands::CommandFill>,
+    /// Fills of slots that are none of role, hook, command or fragment,
+    /// keyed by slot id, each carried verbatim for the host to read.
+    pub data_fills: HashMap<String, Vec<serde_json::Value>>,
 }
 
 /// Resolves a mod's canonical `fills` surface into the runtime's internal
@@ -994,6 +1031,7 @@ pub fn normalize_mod_fills(
         manifest_json: mod_manifest_json.to_string(),
         hook_fills: Vec::new(),
         command_fills: Vec::new(),
+        data_fills: HashMap::new(),
     };
     let Some(obj) = value.as_object_mut() else {
         return Ok(untouched());
@@ -1029,6 +1067,7 @@ pub fn normalize_mod_fills(
     let mut provides: Vec<serde_json::Value> = Vec::new();
     let mut hook_fills: Vec<HookFillDecl> = Vec::new();
     let mut command_fills: Vec<crate::commands::CommandFill> = Vec::new();
+    let mut data_fills: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
 
     for (slot_id, entries) in fill_map {
         let Some(entries) = entries.as_array() else {
@@ -1097,7 +1136,15 @@ pub fn normalize_mod_fills(
                 });
                 continue;
             };
-            if slot.is_role_slot() {
+            let denied = || crate::error::ValidationIssue {
+                path: prefix.clone(),
+                message: format!(
+                    "slot '{slot_id}' requires capability '{}'",
+                    slot.capability.as_deref().unwrap_or("")
+                ),
+            };
+            let kind = crate::commands::classify_fill(slot, fill);
+            if kind == crate::commands::FillKind::Role {
                 if !fill.get("fns").map(|fns| fns.is_object()).unwrap_or(false) {
                     issues.push(crate::error::ValidationIssue {
                         path: format!("{prefix}/fns"),
@@ -1106,17 +1153,11 @@ pub fn normalize_mod_fills(
                     continue;
                 }
                 if gate_denied {
-                    issues.push(crate::error::ValidationIssue {
-                        path: prefix,
-                        message: format!(
-                            "slot '{slot_id}' requires capability '{}'",
-                            slot.capability.as_deref().unwrap_or("")
-                        ),
-                    });
+                    issues.push(denied());
                     continue;
                 }
                 provides.push(serde_json::json!({ "role": slot_id, "fns": fill.get("fns").expect("checked above") }));
-            } else if slot.is_hook_slot() {
+            } else if kind == crate::commands::FillKind::Hook {
                 let handler = fill
                     .get("handler")
                     .and_then(|handler| handler.as_str())
@@ -1129,13 +1170,7 @@ pub fn normalize_mod_fills(
                     continue;
                 };
                 if gate_denied {
-                    issues.push(crate::error::ValidationIssue {
-                        path: prefix,
-                        message: format!(
-                            "slot '{slot_id}' requires capability '{}'",
-                            slot.capability.as_deref().unwrap_or("")
-                        ),
-                    });
+                    issues.push(denied());
                     continue;
                 }
                 hook_fills.push(HookFillDecl {
@@ -1143,6 +1178,12 @@ pub fn normalize_mod_fills(
                     handler: handler.to_string(),
                     mod_name: mod_name.clone(),
                 });
+            } else if kind == crate::commands::FillKind::Data {
+                if gate_denied {
+                    issues.push(denied());
+                    continue;
+                }
+                data_fills.entry(slot_id.clone()).or_default().push(entry.clone());
             } else {
                 let mut fragment = serde_json::Map::new();
                 fragment.insert("id".into(), serde_json::json!(format!("{slot_id}-fill-{index}")));
@@ -1170,6 +1211,7 @@ pub fn normalize_mod_fills(
         manifest_json: serde_json::to_string(&value).map_err(XriptError::Json)?,
         hook_fills,
         command_fills,
+        data_fills,
     })
 }
 

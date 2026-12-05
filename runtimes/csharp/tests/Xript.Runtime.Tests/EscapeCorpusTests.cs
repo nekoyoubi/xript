@@ -65,4 +65,39 @@ public class EscapeCorpusTests
     {
         Assert.NotEmpty(Corpus.GetProperty("cases").EnumerateArray());
     }
+
+    public static TheoryData<string> ContinuationCaseNames() => ContinuationCases(pending: false);
+
+    public static TheoryData<string> PendingContinuationCaseNames() => ContinuationCases(pending: true);
+
+    private static TheoryData<string> ContinuationCases(bool pending)
+    {
+        var data = new TheoryData<string>();
+        foreach (var entry in Corpus.GetProperty("continuations").GetProperty("cases").EnumerateArray())
+        {
+            var isPending = entry.TryGetProperty("requires", out var requires) && requires.GetString() == "pending";
+            if (isPending == pending)
+                data.Add(entry.GetProperty("name").GetString()!);
+        }
+        return data;
+    }
+
+    [Theory(Skip = "requires: \"pending\" — the corpus skips these where the runtime has no real async binding, and C# has none")]
+    [MemberData(nameof(PendingContinuationCaseNames))]
+    public void Skips_A_Pending_Continuation_Case(string name)
+    {
+        _ = name;
+    }
+
+    [Theory]
+    [MemberData(nameof(ContinuationCaseNames))]
+    public void Stops_A_Runaway_Continuation(string name)
+    {
+        var section = Corpus.GetProperty("continuations");
+        var entry = section.GetProperty("cases").EnumerateArray().First(c => c.GetProperty("name").GetString() == name);
+        using var runtime = XriptRuntime.Create(section.GetProperty("manifest").GetRawText(), new RuntimeOptions());
+        var error = Assert.Throws<ExecutionLimitException>(() =>
+            runtime.Execute($"(async () => {{ {entry.GetProperty("script").GetString()}\n}})()"));
+        Assert.Equal("timeout_ms", error.Limit);
+    }
 }

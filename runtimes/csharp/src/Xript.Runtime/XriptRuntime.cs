@@ -17,6 +17,7 @@ public sealed class XriptRuntime : IDisposable
     private readonly bool _strictHtmlVocabulary;
     private readonly Action<FragmentDiagnosticEvent>? _onFragmentDiagnostic;
     private readonly EntryErrorPolicy _entryErrors;
+    private readonly ExportRefPolicy? _exportRefs;
     private readonly Action<ModDiagnostic>? _onModDiagnostic;
     private readonly Action<AuditEvent>? _audit;
     private readonly HashSet<(string Mod, string Handler, string Hook)> _reportedHookFillDenials = [];
@@ -42,6 +43,7 @@ public sealed class XriptRuntime : IDisposable
         _strictHtmlVocabulary = options.StrictHtmlVocabulary;
         _onFragmentDiagnostic = options.OnFragmentDiagnostic;
         _entryErrors = options.EntryErrors;
+        _exportRefs = options.ExportRefs;
         _onModDiagnostic = options.OnModDiagnostic;
         _audit = options.Audit;
         _hardTimeoutMs = options.HardLimits?.TimeoutMs;
@@ -126,13 +128,35 @@ public sealed class XriptRuntime : IDisposable
                 {
                     results.Add(InvokeModExportWithin(fill.Mod, fill.Handler, HookFillArgs(options?.Data), SlotTimeoutMs(hookName)));
                 }
-                catch
+                catch (Exception error) when (error is not ExecutionCancelledException)
                 {
+                    var (name, message, stack) = error is InvokeException { Thrown: { } thrown }
+                        ? thrown
+                        : (error.GetType().Name, error.Message, null);
+                    _sandbox.ReportHookFailure(hookName, null, fill.Mod, name, message, stack);
                     results.Add(_sandbox.UndefinedElement());
                 }
             }
         }
         return [.. results];
+    }
+
+    /// <summary>
+    /// <see cref="FireHook"/> as a task. Scripts run synchronously here and the synchronous fire
+    /// already settles each handler's and each hook fill's promise once the job queue has run, so
+    /// the task is complete when it is returned. It exists so a host can fire hooks the same way
+    /// against every runtime.
+    /// </summary>
+    public Task<JsonElement[]> FireHookAsync(string hookName, FireHookOptions? options = null)
+    {
+        try
+        {
+            return Task.FromResult(FireHook(hookName, options));
+        }
+        catch (Exception error)
+        {
+            return Task.FromException<JsonElement[]>(error);
+        }
     }
 
     private static JsonElement[] HookFillArgs(JsonElement? data)
@@ -143,8 +167,31 @@ public sealed class XriptRuntime : IDisposable
         return [element];
     }
 
+    /// <summary>
+    /// Emits an event to its subscribers. A subscriber's promise result is settled once the job
+    /// queue has run; one that rejected, or is still pending, reads as <c>undefined</c> and is
+    /// reported to <see cref="RuntimeOptions.OnHookError"/>.
+    /// </summary>
     public JsonElement[] Emit(string eventId, FireHookOptions? options = null) =>
         _sandbox.Emit(eventId, options);
+
+    /// <summary>
+    /// <see cref="Emit"/> as a task. Scripts run synchronously here and the synchronous emit
+    /// already settles each subscriber's promise once the job queue has run, so the task is
+    /// complete when it is returned. It exists so a host can emit the same way against every
+    /// runtime.
+    /// </summary>
+    public Task<JsonElement[]> EmitAsync(string eventId, FireHookOptions? options = null)
+    {
+        try
+        {
+            return Task.FromResult(Emit(eventId, options));
+        }
+        catch (Exception error)
+        {
+            return Task.FromException<JsonElement[]>(error);
+        }
+    }
 
     /// <summary>
     /// Cancels every event subscription <paramref name="modId"/> holds and returns how many
@@ -292,7 +339,7 @@ public sealed class XriptRuntime : IDisposable
     public ModInstance LoadMod(string modManifestJson, Dictionary<string, string>? fragmentSources = null)
     {
         var grantedForFills = new HashSet<string>(_sandbox.GrantedCapabilities);
-        var (normalizedJson, hookFills, commandFills) = FillsNormalizer.Normalize(
+        var (normalizedJson, hookFills, commandFills, dataFills) = FillsNormalizer.Normalize(
             modManifestJson, Manifest.Slots ?? [], grantedForFills);
         modManifestJson = normalizedJson;
 
@@ -310,12 +357,29 @@ public sealed class XriptRuntime : IDisposable
         foreach (var diagnostic in instance.Diagnostics)
             SendModDiagnostic(diagnostic);
 
-        RegisterExportCapabilities(mod);
-        var failure = RunEntryScripts(mod, instance, fragmentSources);
-        if (failure is not null && _entryErrors == EntryErrorPolicy.Throw)
-            throw failure;
+        var capabilitiesBefore = _exportCapabilities.ToDictionary(entry => entry.Key, entry => new Dictionary<string, string>(entry.Value));
+        var ownersBefore = _exportOwners.ToDictionary(entry => entry.Key, entry => new List<string>(entry.Value));
+        var mark = _sandbox.MarkLoad(mod.Name);
+        try
+        {
+            RegisterExportCapabilities(mod);
+            var failure = RunEntryScripts(mod, instance, fragmentSources);
+            if (failure is not null && _entryErrors == EntryErrorPolicy.Throw)
+                throw failure;
+            if (failure is null && CheckExportRefs(mod, instance, hookFills, commandFills) is { } refused)
+                throw refused;
+        }
+        catch
+        {
+            RestoreExportTables(capabilitiesBefore, ownersBefore);
+            _sandbox.RollbackLoad(mark, mod.Name);
+            throw;
+        }
+        _sandbox.KeepLoad(mark);
 
         instance.CommandFills = commandFills;
+        instance.Data = dataFills.ToDictionary(
+            entry => entry.Key, entry => (IReadOnlyList<JsonElement>)entry.Value.AsReadOnly(), StringComparer.Ordinal);
         _hookFills.AddRange(hookFills);
         _commandFills.AddRange(commandFills);
         _mods.Add(new LoadedMod(instance, grantedCapabilities, mod));
@@ -563,6 +627,16 @@ public sealed class XriptRuntime : IDisposable
         }
     }
 
+    /// <summary>Puts the export gate and owner tables back as a refused load found them.</summary>
+    private void RestoreExportTables(
+        Dictionary<string, Dictionary<string, string>> capabilities, Dictionary<string, List<string>> owners)
+    {
+        _exportCapabilities.Clear();
+        foreach (var (mod, own) in capabilities) _exportCapabilities[mod] = own;
+        _exportOwners.Clear();
+        foreach (var (name, list) in owners) _exportOwners[name] = list;
+    }
+
     private void SendModDiagnostic(ModDiagnostic diagnostic)
     {
         if (_onModDiagnostic is null) return;
@@ -622,9 +696,14 @@ public sealed class XriptRuntime : IDisposable
                         throw new CommonJsDetectedException(artifact);
 
                     if (isModule)
+                    {
                         _sandbox.EvaluateModule(source, mod.Name);
+                    }
                     else
-                        _sandbox.Execute(source);
+                    {
+                        ScanScriptEntry(mod.Name, instance, path, source);
+                        _sandbox.ExecuteEntry(source);
+                    }
                 }
                 catch (ExecutionCancelledException)
                 {
@@ -643,8 +722,70 @@ public sealed class XriptRuntime : IDisposable
         finally
         {
             _sandbox.SetExportOwner(null);
+            RecordExports(mod.Name, instance);
         }
         return null;
+    }
+
+    private void RecordExports(string modName, ModInstance instance)
+    {
+        try
+        {
+            instance.Exports = _sandbox.ExportNames(modName).AsReadOnly();
+        }
+        catch
+        {
+            // reading the registry never replaces the failure that ended the entry
+        }
+    }
+
+    /// <summary>The runtime's own globals a top-level <c>var</c> may not assign over, as it may not a binding root.</summary>
+    private static readonly HashSet<string> ProtectedBuiltins = new(StringComparer.Ordinal) { "console", "events", "xript", "hooks" };
+
+    /// <summary>
+    /// The load-time scan of one classic entry script, before it runs: a duplicate-declaration
+    /// warning per top-level function declared twice, and a refusal when a top-level <c>var</c>
+    /// assigns over a host binding or one of the runtime's own globals, which sloppy mode would
+    /// otherwise let through unannounced.
+    /// </summary>
+    private void ScanScriptEntry(string modName, ModInstance instance, string script, string source)
+    {
+        var tokens = EntryScanner.Tokenize(source);
+        foreach (var (name, lines) in EntryScanner.DuplicateDeclarations(tokens))
+            RecordModDiagnostic(instance, ModDiagnostics.DuplicateDeclaration(modName, script, name, lines.AsReadOnly()));
+        var bindings = Manifest.Bindings;
+        var redeclared = EntryScanner.TopLevelVarAssignments(tokens)
+            .FirstOrDefault(name => bindings?.ContainsKey(name) == true || ProtectedBuiltins.Contains(name));
+        if (redeclared is not null)
+            throw new ModEntryException(modName, bindings?.ContainsKey(redeclared) == true
+                ? ModDiagnostics.VarOverBindingMessage(redeclared)
+                : ModDiagnostics.VarOverBuiltinMessage(redeclared));
+    }
+
+    /// <summary>
+    /// Checks every export the mod's fills name against what its entry registered, under the
+    /// export reference policy. Returns the exception to throw under <see cref="ExportRefPolicy.Throw"/>.
+    /// </summary>
+    private ModEntryException? CheckExportRefs(
+        ModManifest mod, ModInstance instance, IReadOnlyList<HookFillDecl> hookFills, IReadOnlyList<CommandFill> commandFills)
+    {
+        var registered = new HashSet<string>(instance.Exports, StringComparer.Ordinal);
+        var missing = ModDiagnostics.ExportReferences(mod.Fragments ?? [], hookFills, commandFills)
+            .Where(reference => !registered.Contains(reference.Export))
+            .ToList();
+        if (missing.Count == 0)
+            return null;
+        if (_exportRefs is not { } policy)
+        {
+            var (message, replacement) = ModDiagnostics.UncheckedExportRefNotice(mod.Name, missing[0].Export);
+            _sandbox.Deprecations.Raise("unchecked-export-ref", message, replacement);
+            return null;
+        }
+        foreach (var reference in missing)
+            RecordModDiagnostic(instance, ModDiagnostics.MissingExport(mod.Name, reference));
+        return policy == ExportRefPolicy.Throw
+            ? new ModEntryException(mod.Name, ModDiagnostics.MissingExportsMessage(mod.Name, missing))
+            : null;
     }
 
     /// <summary>An error that already says what went wrong, so an entry failure passes it through instead of wrapping it.</summary>

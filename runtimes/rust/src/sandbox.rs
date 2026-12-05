@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::{Result, XriptError};
@@ -146,7 +146,7 @@ enum HostBinding {
     NestedNamespace(HashMap<String, HostNamespaceMember>),
 }
 
-pub use presence::{missing_binding_names, AccessorGetFn, AccessorSetFn, HostAccessor};
+pub use presence::{AccessorGetFn, AccessorSetFn, HostAccessor};
 
 fn resolve_member_callers(
     members: &mut HashMap<String, HostNamespaceMember>,
@@ -423,7 +423,7 @@ impl Default for ConsoleHandler {
 }
 
 impl ConsoleHandler {
-    fn dispatch(&self, severity: LogSeverity, msg: &str) {
+    pub(crate) fn dispatch(&self, severity: LogSeverity, msg: &str) {
         if let Some(ref on) = self.on {
             on(severity, msg);
             return;
@@ -466,6 +466,15 @@ pub struct RuntimeOptions {
     /// What `load_mod` does when a mod's entry cannot run. Defaults to
     /// [`EntryErrorPolicy::Throw`](crate::EntryErrorPolicy::Throw).
     pub entry_errors: crate::mod_load::EntryErrorPolicy,
+    /// Checks, once a mod's entry has run, that every export its fills name
+    /// (fragment handlers, hook fills, command fills) was registered.
+    /// [`ExportRefPolicy::Throw`](crate::ExportRefPolicy::Throw) refuses such a
+    /// mod with [`XriptError::ModEntry`] naming each missing export;
+    /// [`ExportRefPolicy::Report`](crate::ExportRefPolicy::Report) records a
+    /// `missing-export` diagnostic per dangling reference and loads it. `None`,
+    /// the default, checks nothing at load and raises `unchecked-export-ref` on
+    /// the deprecation channel the first time a dangling reference is seen.
+    pub export_refs: Option<crate::mod_load::ExportRefPolicy>,
     /// Receives every load-time [`ModDiagnostic`](crate::ModDiagnostic), under
     /// either entry error policy. The same findings land on
     /// `ModInstance::diagnostics`.
@@ -512,6 +521,36 @@ pub struct RuntimeOptions {
     /// runtime, a handle, or a pool) serves no script in this mode and fails
     /// with the same error. Off by default.
     pub host_events: bool,
+    /// Receives every handler failure the runtime swallows: a hook handler or
+    /// hook fill that threw or whose promise rejected, an `events` subscriber
+    /// that threw, and a fragment lifecycle handler that threw. A fire's
+    /// results are the same with or without it, and a panicking sink changes
+    /// nothing. Without one no thrown value is read. See
+    /// `spec/hook-error-tests.json`.
+    pub on_hook_error: Option<crate::hook_error::HookErrorSink>,
+    /// Receives every promise rejection in the sandbox that still has no
+    /// handler once the host call that queued it has finished, its jobs
+    /// drained, with the mod that was running when it rejected. Installs the
+    /// engine's rejection tracker; without one no rejection is tracked. See
+    /// `spec/rejection-tests.json`.
+    pub on_unhandled_rejection: Option<crate::hook_error::UnhandledRejectionSink>,
+    /// Whether time spent in host code counts against `timeout_ms`. See
+    /// [`HostTime`]; [`HostTime::Counted`] by default.
+    pub host_time: HostTime,
+}
+
+/// Whether time spent in host code counts against a call's `timeout_ms`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HostTime {
+    /// Wall-clock time: host code a call runs spends its budget like script does.
+    #[default]
+    Counted,
+    /// Only the script's own running time spends the budget. A call is not
+    /// charged for the time inside a sync host binding (less the script the
+    /// binding calls back into), nor, on a yielding runtime, for the time it
+    /// spends parked on an async binding's future; every live budget moves
+    /// back by that much. A script that never stops is still stopped.
+    Excluded,
 }
 
 /// The engine a runtime is built on, and with it what `await` on an async
@@ -689,6 +728,23 @@ pub(crate) struct InterruptFrame {
     /// a region that is not one (every frame on a sync runtime). A laned frame
     /// governs only while its lane is the one running.
     pub(crate) lane: Option<u64>,
+    /// The host time this frame is not charged for, on a runtime built with
+    /// [`HostTime::Excluded`]. Filled in when the frame is pushed.
+    pub(crate) host: Option<crate::host_time::FrameHost>,
+}
+
+impl InterruptFrame {
+    /// When the frame's budget runs out, after debugger pauses and any host
+    /// time it is not charged for.
+    pub(crate) fn expires_at(&self) -> Instant {
+        let paused = self
+            .debug_clock
+            .as_ref()
+            .map(|c| Duration::from_millis(c.load(Ordering::Relaxed)))
+            .unwrap_or_default();
+        let host = self.host.as_ref().map(crate::host_time::FrameHost::credit).unwrap_or_default();
+        self.deadline + paused + host
+    }
 }
 
 /// Interrupt frames are keyed by the thread that pushed them. QuickJS calls
@@ -741,12 +797,7 @@ pub(crate) fn frames_spent(stack: &[InterruptFrame]) -> bool {
     stack.iter().any(|frame| {
         let cancelled = frame.token.as_ref().is_some_and(|t| t.is_cancelled())
             || frame.call_token.as_ref().is_some_and(|t| t.is_cancelled());
-        let paused = frame
-            .debug_clock
-            .as_ref()
-            .map(|c| Duration::from_millis(c.load(Ordering::Relaxed)))
-            .unwrap_or_default();
-        cancelled || now >= frame.deadline + paused
+        cancelled || now >= frame.expires_at()
     })
 }
 
@@ -1041,7 +1092,7 @@ pub struct HandlerIndex {
 pub struct RuntimeProbe {
     heartbeat: std::sync::atomic::AtomicU64,
     current: std::sync::atomic::AtomicUsize,
-    names: std::sync::RwLock<Vec<String>>,
+    names: std::sync::RwLock<BindingNames>,
     yielding: AtomicBool,
     /// The runtime's caller context, so an async binding can resume the call
     /// that awaited it in that call's own lane.
@@ -1050,6 +1101,9 @@ pub struct RuntimeProbe {
     /// run in a call's lane is charged to that call whichever call's poll it
     /// runs inside.
     lane_frames: std::sync::Mutex<HashMap<u64, InterruptFrame>>,
+    /// The host time not charged to scripts, on a runtime built with
+    /// [`HostTime::Excluded`].
+    host_clock: std::sync::OnceLock<Arc<crate::host_time::HostClock>>,
 }
 
 const NO_BINDING: usize = usize::MAX;
@@ -1059,15 +1113,21 @@ impl Default for RuntimeProbe {
         Self {
             heartbeat: std::sync::atomic::AtomicU64::new(0),
             current: std::sync::atomic::AtomicUsize::new(NO_BINDING),
-            names: std::sync::RwLock::new(Vec::new()),
+            names: std::sync::RwLock::new(BindingNames::default()),
             yielding: AtomicBool::new(false),
             caller: std::sync::OnceLock::new(),
             lane_frames: std::sync::Mutex::new(HashMap::new()),
+            host_clock: std::sync::OnceLock::new(),
         }
     }
 }
 
 impl RuntimeProbe {
+    /// The host time not charged to scripts, when the runtime leaves it out.
+    pub(crate) fn host_clock(&self) -> Option<&Arc<crate::host_time::HostClock>> {
+        self.host_clock.get()
+    }
+
     /// Records the budget a yielding call runs under, for its lane.
     pub(crate) fn budget_lane(&self, lane: u64, frame: InterruptFrame) {
         self.lane_frames.lock().unwrap_or_else(|p| p.into_inner()).insert(lane, frame);
@@ -1130,19 +1190,31 @@ impl RuntimeProbe {
         self.names
             .read()
             .unwrap_or_else(|p| p.into_inner())
+            .list
             .get(index)
-            .cloned()
+            .map(|name| name.to_string())
     }
 
     /// Interns a binding name at registration and returns its index.
     fn intern(&self, name: &str) -> usize {
         let mut names = self.names.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = names.iter().position(|n| n == name) {
+        if let Some(&existing) = names.index.get(name) {
             return existing;
         }
-        names.push(name.to_string());
-        names.len() - 1
+        let interned: Arc<str> = Arc::from(name);
+        let index = names.list.len();
+        names.list.push(interned.clone());
+        names.index.insert(interned, index);
+        index
     }
+}
+
+/// Binding names interned by index, so the probe can name the binding a
+/// thread is inside from one relaxed load.
+#[derive(Default)]
+struct BindingNames {
+    list: Vec<Arc<str>>,
+    index: HashMap<Arc<str>, usize>,
 }
 
 /// Marks a binding entered for the guard's lifetime, restoring whatever was
@@ -1151,12 +1223,14 @@ impl RuntimeProbe {
 struct BindingScope<'a> {
     probe: &'a RuntimeProbe,
     previous: usize,
+    _host: Option<crate::host_time::HostSegment>,
 }
 
 impl<'a> BindingScope<'a> {
     fn enter(probe: &'a RuntimeProbe, index: usize) -> Self {
         let previous = probe.current.swap(index, Ordering::Relaxed);
-        Self { probe, previous }
+        let host = probe.host_clock().map(|clock| clock.enter());
+        Self { probe, previous, _host: host }
     }
 }
 
@@ -1216,6 +1290,13 @@ impl Engine {
             Engine::Async { rt, .. } => pollster::block_on(rt.set_interrupt_handler(Some(handler))),
         }
     }
+
+    fn set_rejection_tracker(&self, tracker: rquickjs::runtime::RejectionTracker) {
+        match self {
+            Engine::Sync { rt, .. } => rt.set_host_promise_rejection_tracker(Some(tracker)),
+            Engine::Async { rt, .. } => pollster::block_on(rt.set_host_promise_rejection_tracker(Some(tracker))),
+        }
+    }
 }
 
 /// An engine's runtime before its context exists, so limits and the module
@@ -1272,6 +1353,8 @@ pub struct XriptRuntime {
     /// Holds its own handle on the context, so the functions it keeps are
     /// released under the runtime lock before the QuickJS runtime goes away.
     retained: Arc<crate::retained::RetainedRegistry>,
+    on_hook_error: Option<crate::hook_error::HookErrorSink>,
+    rejections: Option<Arc<crate::hook_error::RejectionLog>>,
     caller: crate::caller_context::CallerContext,
     engine: Engine,
     /// The context's identity, to recognize it on this thread's record of
@@ -1304,13 +1387,72 @@ pub struct XriptRuntime {
     strict_html_vocabulary: bool,
     on_fragment_diagnostic: Option<FragmentDiagnosticSink>,
     entry_errors: crate::mod_load::EntryErrorPolicy,
+    export_refs: Option<crate::mod_load::ExportRefPolicy>,
     on_mod_diagnostic: Option<crate::mod_load::ModDiagnosticSink>,
+    deprecations: crate::deprecation::DeprecationChannel,
     probe: Arc<RuntimeProbe>,
     value_fidelity: bool,
     host_events: bool,
     bus_token: String,
     #[cfg_attr(not(feature = "threads"), allow(dead_code))]
     bus_peer: Option<crate::bus_hub::BusPeer>,
+}
+
+/// The async host work a yielding runtime has spawned and not yet finished,
+/// kept in the context's userdata: an async binding's host future, or a wait
+/// on another runtime's answer. While any is outstanding, a pending promise
+/// may still settle.
+#[derive(Clone, Default)]
+pub(crate) struct HostWork(Arc<std::sync::atomic::AtomicUsize>);
+
+// SAFETY: `HostWork` holds no JS values, so it has no `'js` lifetime to change.
+unsafe impl<'js> rquickjs::JsLifetime<'js> for HostWork {
+    type Changed<'to> = HostWork;
+}
+
+impl HostWork {
+    pub(crate) fn install(ctx: &Ctx<'_>) {
+        let _ = ctx.store_userdata(HostWork::default());
+    }
+
+    pub(crate) fn of(ctx: &Ctx<'_>) -> Option<HostWork> {
+        ctx.userdata::<HostWork>().map(|work| work.clone())
+    }
+
+    /// Counts one piece of host work until the guard drops.
+    pub(crate) fn begin(&self) -> HostWorkGuard {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        HostWorkGuard(self.0.clone())
+    }
+
+    pub(crate) fn outstanding(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+}
+
+pub(crate) struct HostWorkGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for HostWorkGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What a mod load is about to change on the host side, kept so a refused
+/// load can put it back.
+struct LoadMark {
+    retained: u64,
+    export_caps: HashMap<String, HashMap<String, Option<String>>>,
+    export_owners: HashMap<String, Vec<String>>,
+    bus: Option<f64>,
+}
+
+impl Drop for XriptRuntime {
+    fn drop(&mut self) {
+        if let Some(log) = self.rejections.clone() {
+            self.with_context(|_| log.clear());
+        }
+    }
 }
 
 impl std::fmt::Debug for XriptRuntime {
@@ -1343,13 +1485,21 @@ macro_rules! in_call {
                         crate::stack_guard::fit(&inner);
                         let $ctx = &inner;
                         let $flags = &flags;
-                        $body.await
+                        let out = $body.await;
+                        $runtime.flush_rejections(&inner);
+                        out
                     });
                     crate::yielding::Governed::new($runtime, frame, watch, call).await
                 }
             },
         }
     };
+}
+
+/// `code` as the body of an async function, called: what `execute_async`
+/// evaluates.
+fn async_body(code: &str) -> String {
+    format!("(async () => {{\n{code}\n}})()")
 }
 
 fn effective_limit(manifest: Option<u64>, hard: Option<u64>) -> Option<u64> {
@@ -1421,6 +1571,7 @@ impl XriptRuntime {
     ) -> Result<Self> {
         crate::manifest::validate_structure(&manifest)?;
         let host_events = options.host_events;
+        let host_time = options.host_time;
         if host_events {
             crate::event_bus::check_host_events(&manifest)?;
         }
@@ -1482,7 +1633,8 @@ impl XriptRuntime {
             },
         );
 
-        let missing_bindings = missing_binding_names(&manifest, &options.host_bindings);
+        let presence::Presence { missing: missing_bindings, provided: provided_bindings } =
+            presence::presence(&manifest, &options.host_bindings);
         if options.strict_bindings && !missing_bindings.is_empty() {
             return Err(XriptError::MissingBindings {
                 missing: missing_bindings.clone(),
@@ -1512,7 +1664,10 @@ impl XriptRuntime {
         let strict_html_vocabulary = options.strict_html_vocabulary;
         let on_fragment_diagnostic = options.on_fragment_diagnostic.clone();
         let entry_errors = options.entry_errors;
+        let export_refs = options.export_refs;
         let on_mod_diagnostic = options.on_mod_diagnostic.clone();
+        let on_hook_error = options.on_hook_error.clone();
+        let on_unhandled_rejection = options.on_unhandled_rejection.clone();
 
         let debug = options
             .debug
@@ -1560,12 +1715,14 @@ impl XriptRuntime {
             register_error_classes(&ctx)?;
             register_console(&ctx, options.console)?;
             let host_bindings = options.host_bindings.resolve_callers(&caller);
-            register_bindings(&ctx, &manifest, host_bindings, &granted, &audit, &probe)?;
+            register_bindings(&ctx, &manifest, host_bindings, provided_bindings, &granted, &audit, &probe)?;
             crate::deprecation::stash_shadowable(&ctx, &manifest)?;
             register_exports_surface(&ctx)?;
+            crate::hook_error::install(&ctx, on_hook_error.as_ref())?;
             register_hooks(&ctx, &manifest, &granted, hook_seq.clone())?;
-            crate::event_bus::install(&ctx, &manifest, &granted, &caller, &bus_token, seat.as_ref(), host_events)?;
+            crate::event_bus::install(&ctx, &manifest, &granted, &caller, &bus_token, seat.as_ref(), host_events, on_hook_error.as_ref())?;
             crate::dispatch::Dispatch::install(&ctx).map_err(|e| XriptError::Engine(e.to_string()))?;
+            HostWork::install(&ctx);
             let shadowed = crate::deprecation::replaced_bindings(&ctx, &manifest)?;
             if let Some(ref session) = debug {
                 crate::debug::register_debug_probe(&ctx, session)?;
@@ -1584,6 +1741,9 @@ impl XriptRuntime {
             handler_probe
                 .heartbeat
                 .fetch_add(1, Ordering::Relaxed);
+            if let Some(clock) = handler_probe.host_clock() {
+                clock.script_ticked();
+            }
             let frames = lock_frames(&handler_frames);
             let stack = handler_probe.governing(
                 frames.get(&std::thread::current().id()).map(Vec::as_slice).unwrap_or(&[]),
@@ -1605,14 +1765,7 @@ impl XriptRuntime {
                 return true;
             }
             let now = Instant::now();
-            let expired = stack.iter().any(|frame| {
-                let paused = frame
-                    .debug_clock
-                    .as_ref()
-                    .map(|c| Duration::from_millis(c.load(Ordering::Relaxed)))
-                    .unwrap_or_default();
-                now >= frame.deadline + paused
-            });
+            let expired = stack.iter().any(|frame| now >= frame.expires_at());
             if expired {
                 for frame in stack.iter() {
                     frame.interrupted.store(true, Ordering::Relaxed);
@@ -1623,7 +1776,19 @@ impl XriptRuntime {
             }
         }) as Box<dyn FnMut() -> bool + Send>);
 
+        let rejections = on_unhandled_rejection.map(|sink| {
+            let log = crate::hook_error::RejectionLog::new(sink);
+            engine.set_rejection_tracker(log.tracker(caller.clone()));
+            engine.with(|ctx| log.watch_jobs(&ctx, caller.clone()));
+            log
+        });
+
         let context_key = engine.with(|ctx| crate::reentry::key_of(&ctx));
+        if host_time == HostTime::Excluded {
+            let clock = Arc::new(crate::host_time::HostClock::default());
+            clock.bind(context_key);
+            let _ = probe.host_clock.set(clock);
+        }
         retained.attach(crate::retained::Attachment {
             context: match &engine {
                 Engine::Sync { ctx, .. } => crate::retained::ContextHandle::Sync(ctx.clone()),
@@ -1633,10 +1798,13 @@ impl XriptRuntime {
             frames: interrupt_frames.clone(),
             timeout_ms: effective_timeout_ms,
             cancellation: cancellation.clone(),
+            host_clock: probe.host_clock().cloned(),
         });
 
         Ok(Self {
             retained,
+            on_hook_error,
+            rejections,
             caller,
             engine,
             context_key,
@@ -1663,7 +1831,9 @@ impl XriptRuntime {
             strict_html_vocabulary,
             on_fragment_diagnostic,
             entry_errors,
+            export_refs,
             on_mod_diagnostic,
+            deprecations,
             probe,
             value_fidelity,
             host_events,
@@ -1682,7 +1852,14 @@ impl XriptRuntime {
         if !peer.hub.pending(peer.worker) {
             return Ok(0);
         }
-        Ok(self.call_internal("busServe", &[])?.as_u64().unwrap_or(0) as usize)
+        let host_started = !self.reentering();
+        let served = pollster::block_on(async {
+            in_call!(self, None, |ctx, flags| async {
+                let _fire = self.caller.host_fire(host_started);
+                crate::internals::call(ctx, flags, "busServe", &[]).await
+            })
+        })?;
+        Ok(served.as_u64().unwrap_or(0) as usize)
     }
 
     /// Calls the internal helper `name` with `args` under one call's budget
@@ -1711,7 +1888,12 @@ impl XriptRuntime {
     /// many inner regions come and go. Frames are per-thread, so a shared
     /// runtime driven from several threads keeps each thread's deadline and
     /// cancellation to itself.
-    pub(crate) fn push_interrupt_frame(&self, frame: InterruptFrame) -> InterruptGuard {
+    pub(crate) fn push_interrupt_frame(&self, mut frame: InterruptFrame) -> InterruptGuard {
+        if frame.host.is_none()
+            && let Some(clock) = self.probe.host_clock()
+        {
+            frame.host = Some(clock.mark(frame.lane));
+        }
         push_frame(&self.interrupt_frames, frame)
     }
 
@@ -1778,8 +1960,103 @@ impl XriptRuntime {
         code: &str,
         timeout_override_ms: Option<u64>,
     ) -> Result<ExecutionResult> {
-        let body = format!("(async () => {{\n{code}\n}})()");
-        self.eval_within_async(&body, timeout_override_ms).await
+        self.eval_within_async(&async_body(code), timeout_override_ms).await
+    }
+
+    /// Compiles `code` to bytecode without running it, for
+    /// [`execute_compiled`](Self::execute_compiled) to run later in place of
+    /// [`execute`](Self::execute), skipping the parse. A syntax error fails
+    /// here, as `execute` would fail on it.
+    ///
+    /// The result is for a host caching its own scripts. It is wrapped in an
+    /// envelope naming the build that wrote it and carrying a checksum, and
+    /// only this build of `xript-runtime` reads it back. QuickJS does not
+    /// validate bytecode, so never run compiled bytes that came from a mod,
+    /// a user, or anywhere else the host does not control: the envelope
+    /// catches a stale cache or a damaged file, not a forged one. Nothing a
+    /// mod supplies is ever read as bytecode.
+    ///
+    /// Compiled code runs under everything source runs under: the locked
+    /// function constructors, the sealed globals, the call budget and
+    /// cancellation, and caller attribution are properties of the runtime,
+    /// not of the code. Specific to this runtime; the other xript runtimes
+    /// have no equivalent.
+    pub fn compile(&self, code: &str) -> Result<Vec<u8>> {
+        self.compile_as(code, crate::bytecode::Kind::Script)
+    }
+
+    /// [`compile`](Self::compile) for [`execute_compiled_async`](Self::execute_compiled_async):
+    /// `code` is compiled as [`execute_async`](Self::execute_async) runs it,
+    /// as the body of an async function.
+    pub fn compile_async(&self, code: &str) -> Result<Vec<u8>> {
+        self.compile_as(&async_body(code), crate::bytecode::Kind::AsyncBody)
+    }
+
+    fn compile_as(&self, source: &str, kind: crate::bytecode::Kind) -> Result<Vec<u8>> {
+        self.with_context(|ctx| {
+            crate::bytecode::seal(&ctx, source, kind).map_err(|error| match error {
+                rquickjs::Error::Exception => XriptError::Script(format_rejection(&ctx, &ctx.catch())),
+                other => XriptError::Engine(other.to_string()),
+            })
+        })
+    }
+
+    /// Runs a script [`compile`](Self::compile) produced, as
+    /// [`execute`](Self::execute) runs source. Bytes that are not a compiled
+    /// script, were written by another build, were compiled with
+    /// [`compile_async`](Self::compile_async), or were damaged since are
+    /// refused with [`XriptError::CompiledScript`] before the engine reads
+    /// any of them.
+    pub fn execute_compiled(&self, compiled: &[u8]) -> Result<ExecutionResult> {
+        self.execute_compiled_within(compiled, None)
+    }
+
+    /// [`execute_compiled`](Self::execute_compiled), with an optional
+    /// per-call timeout, as for [`execute_within`](Self::execute_within).
+    pub fn execute_compiled_within(
+        &self,
+        compiled: &[u8],
+        timeout_override_ms: Option<u64>,
+    ) -> Result<ExecutionResult> {
+        let run = self.run_compiled(compiled, crate::bytecode::Kind::Script, timeout_override_ms);
+        match self.mode {
+            RuntimeMode::Sync => crate::dispatch::run_now(run),
+            RuntimeMode::Async => pollster::block_on(run),
+        }
+    }
+
+    /// Runs a script [`compile_async`](Self::compile_async) produced, as
+    /// [`execute_async`](Self::execute_async) runs source.
+    pub async fn execute_compiled_async(&self, compiled: &[u8]) -> Result<ExecutionResult> {
+        self.execute_compiled_within_async(compiled, None).await
+    }
+
+    /// [`execute_compiled_async`](Self::execute_compiled_async), with an
+    /// optional per-call timeout.
+    pub async fn execute_compiled_within_async(
+        &self,
+        compiled: &[u8],
+        timeout_override_ms: Option<u64>,
+    ) -> Result<ExecutionResult> {
+        self.run_compiled(compiled, crate::bytecode::Kind::AsyncBody, timeout_override_ms).await
+    }
+
+    async fn run_compiled(
+        &self,
+        compiled: &[u8],
+        kind: crate::bytecode::Kind,
+        timeout_override_ms: Option<u64>,
+    ) -> Result<ExecutionResult> {
+        let start = Instant::now();
+        let _caller = self.caller.enter(None);
+        let value = in_call!(self, timeout_override_ms, |ctx, flags| async move {
+            let payload = crate::bytecode::open(ctx, compiled, kind)?;
+            crate::dispatch::evaluate_compiled(ctx, flags, payload).await
+        });
+        Ok(ExecutionResult {
+            value: value?,
+            duration_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
     /// Evaluates `code` as a script, as [`execute`](Self::execute) does, as a
@@ -1803,12 +2080,44 @@ impl XriptRuntime {
 
     /// Runs every pending job and spawned host future on an async-mode
     /// runtime until none remain, settling work a script started without
-    /// awaiting it. Returns immediately on a sync-mode runtime.
+    /// awaiting it. Returns immediately on a sync-mode runtime. Each job runs
+    /// under a budget of its own, the runtime's `timeout_ms`, so a
+    /// continuation that never stops is stopped there. A rejection that work
+    /// left unhandled, a stopped continuation's included, is reported to
+    /// [`RuntimeOptions::on_unhandled_rejection`] before it returns.
     pub async fn idle(&self) {
         if self.reentering() {
             self.with_context(|ctx| drain_jobs(&ctx));
         } else if let Engine::Async { rt, .. } = &self.engine {
-            crate::reentry::HeldWhilePolled::new(self.context_key, rt.idle()).await;
+            crate::reentry::HeldWhilePolled::new(self.context_key, self.run_jobs_budgeted(rt)).await;
+            if self.rejections.is_some() {
+                let _frame = self.push_interrupt_frame(self.call_frame(self.effective_timeout_ms, false));
+                self.with_context(|ctx| self.flush_rejections(&ctx));
+            }
+        }
+    }
+
+    /// Runs an async engine's jobs and spawned host futures until none
+    /// remain, one at a time, each under a fresh interrupt frame.
+    async fn run_jobs_budgeted(&self, rt: &AsyncRuntime) {
+        let _idling = self.rejections.as_ref().map(|log| log.idling());
+        loop {
+            let ran = {
+                let _frame = self.push_interrupt_frame(self.call_frame(self.effective_timeout_ms, false));
+                rt.execute_pending_job().await
+            };
+            match ran {
+                Ok(true) => {}
+                Err(thrown) => {
+                    thrown.0.with(|ctx| crate::hook_error::job_threw(&ctx)).await;
+                }
+                Ok(false) => {
+                    if !rt.is_job_pending().await {
+                        return;
+                    }
+                    crate::yielding::UntilWoken::default().await;
+                }
+            }
         }
     }
 
@@ -1833,6 +2142,7 @@ impl XriptRuntime {
             interrupted: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
             lane: None,
+            host: None,
         }
     }
 
@@ -1916,8 +2226,24 @@ impl XriptRuntime {
             interrupted: flags.interrupted.clone(),
             cancelled: flags.cancelled.clone(),
             lane: None,
+            host: None,
         });
-        self.enter(entry, |ctx| body(&ctx, &flags))
+        let outermost = matches!(entry, Entry::Lock);
+        self.enter(entry, |ctx| {
+            let out = body(&ctx, &flags);
+            if outermost {
+                self.flush_rejections(&ctx);
+            }
+            out
+        })
+    }
+
+    /// Reports the rejections the call that just ended left unhandled, when
+    /// the host listens for them.
+    pub(crate) fn flush_rejections(&self, ctx: &Ctx<'_>) {
+        if let Some(ref log) = self.rejections {
+            log.flush(ctx, &self.caller);
+        }
     }
 
     /// Whether the runtime is already running on the calling thread, so a new
@@ -1943,9 +2269,11 @@ impl XriptRuntime {
     /// Runs `f` on the context, the way [`entry`](Self::entry) decided.
     fn enter<R>(&self, entry: Entry, f: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
         match entry {
-            // SAFETY: `held` found the context on this thread's record, so its
-            // lock is held further up this thread's stack for the whole call.
-            Entry::Held(raw) => unsafe { crate::reentry::with_held(raw, f) },
+            Entry::Held(raw) => {
+                // SAFETY: `held` found the context on this thread's record, so its
+                // lock is held further up this thread's stack for the whole call.
+                unsafe { crate::reentry::with_held(raw, f) }
+            }
             Entry::Lock => self.engine.with(f),
         }
     }
@@ -2020,6 +2348,7 @@ impl XriptRuntime {
             &fragment_sources,
             self.strict_html_vocabulary,
         )?;
+        mod_instance.data = normalized.data_fills;
 
         if let Some(ref sink) = self.on_fragment_diagnostic {
             for fragment in &mod_instance.fragments {
@@ -2036,6 +2365,7 @@ impl XriptRuntime {
             serde_json::from_str(mod_manifest_json).map_err(XriptError::Json)?;
         let entry = mod_manifest.entry_block();
         let owning_mod = mod_instance.name.clone();
+        let mark = self.mark_load(&owning_mod);
         if let Some(ref entry) = entry {
             let mut caps = self.export_caps.lock().unwrap();
             let mut owners = self.export_owners.lock().unwrap();
@@ -2058,22 +2388,43 @@ impl XriptRuntime {
         let (scripts, mut failure) =
             self.resolve_entry_sources(&mut mod_instance, &mod_manifest, entry_source, &fragment_sources);
 
-        if failure.is_none() {
+        let entry_ran = failure.is_none();
+        if entry_ran {
             for (script, source) in &scripts {
-                match self.run_entry_script(&mod_name, source, is_module).await {
+                let mut refused = None;
+                if !is_module && crate::module::detect_commonjs(source).is_none() {
+                    for duplicate in crate::entry_scan::duplicate_declarations(source) {
+                        let diagnostic = crate::mod_load::duplicate_declaration_diagnostic(
+                            &mod_name,
+                            script,
+                            &duplicate.name,
+                            duplicate.lines,
+                        );
+                        self.record_mod_diagnostic(&mut mod_instance, diagnostic);
+                    }
+                    refused = self.var_over_binding(&mod_name, source);
+                }
+                let ran = match refused {
+                    Some(error) => Err(error),
+                    None => self.run_entry_script(&mod_name, source, is_module).await,
+                };
+                match ran {
                     Ok(()) => {}
-                    Err(XriptError::Cancelled) => return Err(XriptError::Cancelled),
+                    Err(XriptError::Cancelled) => {
+                        self.refuse_load(&mod_name, mark);
+                        return Err(XriptError::Cancelled);
+                    }
                     Err(error) => {
                         self.record_mod_diagnostic(
                             &mut mod_instance,
                             crate::mod_load::ModDiagnostic {
-                                code: crate::mod_load::ModDiagnosticCode::EntryFailed,
-                                severity: crate::mod_load::ModDiagnosticSeverity::Error,
-                                mod_name: mod_name.clone(),
-                                message: error.to_string(),
                                 script: Some(script.clone()),
-                                fragment_id: None,
-                                field: None,
+                                ..crate::mod_load::ModDiagnostic::new(
+                                    crate::mod_load::ModDiagnosticCode::EntryFailed,
+                                    crate::mod_load::ModDiagnosticSeverity::Error,
+                                    &mod_name,
+                                    error.to_string(),
+                                )
                             },
                         );
                         failure = Some(error);
@@ -2081,13 +2432,24 @@ impl XriptRuntime {
                     }
                 }
             }
+            mod_instance.set_exports(self.export_names(&mod_name));
         }
 
+        let entry_completed = entry_ran && failure.is_none();
         if let Some(error) = failure
             && self.entry_errors == crate::mod_load::EntryErrorPolicy::Throw
         {
+            self.refuse_load(&mod_name, mark);
             return Err(error);
         }
+        if entry_completed
+            && let Some(refused) =
+                self.check_export_refs(&mut mod_instance, &normalized.hook_fills, &normalized.command_fills)
+        {
+            self.refuse_load(&mod_name, mark);
+            return Err(refused);
+        }
+        self.keep_load(&mod_name, mark);
 
         self.hook_fills.lock().unwrap().extend(normalized.hook_fills);
         self.command_fills
@@ -2102,6 +2464,67 @@ impl XriptRuntime {
             .push(mod_instance.clone());
 
         Ok(mod_instance)
+    }
+
+    /// Notes what a load of `mod_name` is about to add, so a refused load can
+    /// be undone with [`refuse_load`](Self::refuse_load).
+    fn mark_load(&self, mod_name: &str) -> LoadMark {
+        self.call_internal_quietly("markLoad", mod_name);
+        LoadMark {
+            retained: self.retained.mark(),
+            export_caps: self.export_caps.lock().unwrap().clone(),
+            export_owners: self.export_owners.lock().unwrap().clone(),
+            bus: self.bus_checkpoint(mod_name),
+        }
+    }
+
+    /// Undoes what a refused load of `mod_name` added: the hook and fragment
+    /// handlers and retained callbacks its entry added, the exports it
+    /// registered and declared (back to what that name held before), and the
+    /// event subscriptions, declarations and namespace claims it made, through
+    /// the bus checkpoint. An earlier mod of the same name keeps what it had.
+    fn refuse_load(&self, mod_name: &str, mark: LoadMark) {
+        self.call_internal_quietly("refuseLoad", mod_name);
+        if let Some(checkpoint) = mark.bus {
+            self.call_bus_quietly("busRollback", checkpoint);
+        }
+        self.retained.release_mod_since(mod_name, mark.retained);
+        *self.export_caps.lock().unwrap() = mark.export_caps;
+        *self.export_owners.lock().unwrap() = mark.export_owners;
+    }
+
+    fn keep_load(&self, mod_name: &str, mark: LoadMark) {
+        self.call_internal_quietly("keepLoad", mod_name);
+        if let Some(checkpoint) = mark.bus {
+            self.call_bus_quietly("busRelease", checkpoint);
+        }
+    }
+
+    /// Calls the internal helper `name` with `mod_name`, outside any budget:
+    /// the load bookkeeping helpers run no mod code.
+    fn call_internal_quietly(&self, name: &str, mod_name: &str) {
+        self.with_context(|ctx| {
+            if let Ok(helper) = crate::internals::get::<Function>(&ctx, name) {
+                let _ = helper.call::<_, Value>((mod_name,));
+            }
+        });
+    }
+
+    /// Takes a bus checkpoint before a load of `mod_name`, outside any budget
+    /// like the other load bookkeeping.
+    fn bus_checkpoint(&self, mod_name: &str) -> Option<f64> {
+        self.with_context(|ctx| {
+            let helper = crate::internals::get::<Function>(&ctx, "busCheckpoint").ok()?;
+            helper.call::<_, Value>((mod_name,)).ok()?.as_number()
+        })
+    }
+
+    fn call_bus_quietly(&self, name: &str, checkpoint: f64) {
+        self.with_context(|ctx| {
+            if let Ok(helper) = crate::internals::get::<Function>(&ctx, name) {
+                let _ = helper.call::<_, Value>((checkpoint,));
+            }
+        });
     }
 
     fn record_mod_diagnostic(
@@ -2143,13 +2566,13 @@ impl XriptRuntime {
                     self.record_mod_diagnostic(
                         mod_instance,
                         crate::mod_load::ModDiagnostic {
-                            code: crate::mod_load::ModDiagnosticCode::MissingEntryScript,
-                            severity: crate::mod_load::ModDiagnosticSeverity::Error,
-                            mod_name: mod_instance.name.clone(),
-                            message: error.to_string(),
                             script: Some(script),
-                            fragment_id: None,
-                            field: None,
+                            ..crate::mod_load::ModDiagnostic::new(
+                                crate::mod_load::ModDiagnosticCode::MissingEntryScript,
+                                crate::mod_load::ModDiagnosticSeverity::Error,
+                                &mod_instance.name,
+                                error.to_string(),
+                            )
                         },
                     );
                     first_missing.get_or_insert(error);
@@ -2176,6 +2599,26 @@ impl XriptRuntime {
         evaluated
     }
 
+    /// Refuses a classic entry whose top-level `var` assigns over a host
+    /// binding or one of the runtime's own globals: both are read-only, and in
+    /// the sloppy mode an entry runs in the assignment would otherwise be
+    /// dropped without a word.
+    fn var_over_binding(&self, mod_name: &str, source: &str) -> Option<XriptError> {
+        const BUILT_IN_GLOBALS: [&str; 4] = ["console", "events", "xript", "hooks"];
+        let bindings = self.manifest.bindings.as_ref();
+        let runtime_global = |name: &str| BUILT_IN_GLOBALS.contains(&name) && !(self.host_events && name == "events");
+        let is_binding = |name: &str| !runtime_global(name) && bindings.is_some_and(|bindings| bindings.contains_key(name));
+        let name = crate::entry_scan::top_level_var_assignments(source)
+            .into_iter()
+            .find(|name| runtime_global(name) || is_binding(name))?;
+        let message = if runtime_global(&name) {
+            format!("'{name}' is a runtime global and is read-only, and a top-level var cannot redeclare it")
+        } else {
+            format!("'{name}' is read-only: it is a host binding, and a top-level var cannot redeclare it")
+        };
+        Some(XriptError::ModEntry { mod_name: mod_name.to_string(), message })
+    }
+
     /// Evaluates a classic-script entry under the same deadline and
     /// cancellation as any other execution, so an entry that never ends is an
     /// [`XriptError::ExecutionLimit`] rather than a load that never returns.
@@ -2186,6 +2629,7 @@ impl XriptRuntime {
             return Err(XriptError::Cancelled);
         }
         let entry = self.entry();
+        let outermost = matches!(entry, Entry::Lock);
         let interrupted = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let _interrupt = self.push_interrupt_frame(InterruptFrame {
@@ -2196,26 +2640,44 @@ impl XriptRuntime {
             interrupted: interrupted.clone(),
             cancelled: cancelled.clone(),
             lane: None,
+            host: None,
         });
 
         self.enter(entry, |ctx| {
-            let res: std::result::Result<Value, _> = ctx.eval(source);
-            if res.is_ok() {
-                return Ok(());
+            let res: std::result::Result<Value, _> = crate::bytecode::eval_script(&ctx, source);
+            let ended = self.script_entry_outcome(&ctx, mod_name, res, outermost, &interrupted, &cancelled);
+            if outermost {
+                self.flush_rejections(&ctx);
             }
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(XriptError::Cancelled);
-            }
-            if interrupted.load(Ordering::Relaxed) {
-                return Err(XriptError::ExecutionLimit {
-                    limit: "timeout_ms".into(),
-                });
-            }
-            let caught = ctx.catch();
-            Err(XriptError::ModEntry {
-                mod_name: mod_name.to_string(),
-                message: format_rejection(&ctx, &caught),
-            })
+            ended
+        })
+    }
+
+    fn script_entry_outcome(
+        &self,
+        ctx: &Ctx<'_>,
+        mod_name: &str,
+        res: std::result::Result<Value<'_>, rquickjs::Error>,
+        outermost: bool,
+        interrupted: &AtomicBool,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        if res.is_ok() && outermost {
+            drain_jobs(ctx);
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(XriptError::Cancelled);
+        }
+        if interrupted.load(Ordering::Relaxed) {
+            return Err(XriptError::ExecutionLimit { limit: "timeout_ms".into() });
+        }
+        if res.is_ok() {
+            return Ok(());
+        }
+        let caught = ctx.catch();
+        Err(XriptError::ModEntry {
+            mod_name: mod_name.to_string(),
+            message: format_rejection(ctx, &caught),
         })
     }
 
@@ -2246,20 +2708,25 @@ impl XriptRuntime {
 
         let call = rquickjs::async_with!(ctx => |ctx| {
             crate::stack_guard::fit(&ctx);
-            let declared = match Module::declare(ctx.clone(), "xript:mod-entry", source) {
-                Ok(m) => m,
-                Err(_) => return Err(module_eval_error(&ctx, &mod_name, &cancelled, &interrupted)),
-            };
-            let (evaluated, promise) = match declared.eval() {
-                Ok(pair) => pair,
-                Err(_) => return Err(module_eval_error(&ctx, &mod_name, &cancelled, &interrupted)),
-            };
-            drain_jobs(&ctx);
-            match crate::yielding::Abortable::new(promise.into_future::<Value>(), body_watch).await {
-                Ok(Ok(_)) => harvest_named_exports(&ctx, &evaluated),
-                Ok(Err(_)) => Err(module_eval_error(&ctx, &mod_name, &cancelled, &interrupted)),
-                Err(limit) => Err(limit),
+            let out = async {
+                let declared = match Module::declare(ctx.clone(), "xript:mod-entry", source) {
+                    Ok(m) => m,
+                    Err(_) => return Err(module_eval_error(&ctx, &mod_name, &cancelled, &interrupted)),
+                };
+                let (evaluated, promise) = match declared.eval() {
+                    Ok(pair) => pair,
+                    Err(_) => return Err(module_eval_error(&ctx, &mod_name, &cancelled, &interrupted)),
+                };
+                drain_jobs(&ctx);
+                match crate::yielding::Abortable::new(crate::yielding::settled(promise), body_watch).await {
+                    Ok(Ok(_)) => harvest_named_exports(&ctx, &evaluated),
+                    Ok(Err(_)) => Err(module_eval_error(&ctx, &mod_name, &cancelled, &interrupted)),
+                    Err(limit) => Err(limit),
+                }
             }
+            .await;
+            self.flush_rejections(&ctx);
+            out
         });
 
         crate::yielding::Governed::new(self, frame, watch, call).await
@@ -2271,6 +2738,7 @@ impl XriptRuntime {
         let cancelled = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
         let entry = self.entry();
+        let outermost = matches!(entry, Entry::Lock);
 
         let _interrupt = self.push_interrupt_frame(InterruptFrame {
             deadline: start + Duration::from_millis(timeout_ms),
@@ -2280,59 +2748,75 @@ impl XriptRuntime {
             interrupted: interrupted.clone(),
             cancelled: cancelled.clone(),
             lane: None,
+            host: None,
         });
 
         self.library_registry.load_phase.store(true, Ordering::Relaxed);
         let result = self.enter(entry, |ctx| -> Result<()> {
-            let declared = match Module::declare(ctx.clone(), "xript:mod-entry", source) {
-                Ok(m) => m,
-                Err(_) => {
-                    return Err(module_eval_error(&ctx, mod_name, &cancelled, &interrupted));
-                }
-            };
-
-            let (evaluated, promise) = match declared.eval() {
-                Ok(pair) => pair,
-                Err(_) => {
-                    return Err(module_eval_error(&ctx, mod_name, &cancelled, &interrupted));
-                }
-            };
-
-            loop {
-                match promise.state() {
-                    PromiseState::Pending => {
-                        if !ctx.execute_pending_job() {
-                            if cancelled.load(Ordering::Relaxed) {
-                                return Err(XriptError::Cancelled);
-                            }
-                            if interrupted.load(Ordering::Relaxed) {
-                                return Err(XriptError::ExecutionLimit {
-                                    limit: "timeout_ms".into(),
-                                });
-                            }
-                            return Err(XriptError::ModEntry {
-                                mod_name: mod_name.to_string(),
-                                message: "module top-level await never settled (no pending jobs left)".into(),
-                            });
-                        }
-                    }
-                    PromiseState::Resolved => break,
-                    PromiseState::Rejected => {
-                        let _ = promise.result::<Value>();
-                        let rejection = ctx.catch();
-                        return Err(XriptError::ModEntry {
-                            mod_name: mod_name.to_string(),
-                            message: format_rejection(&ctx, &rejection),
-                        });
-                    }
-                }
+            let ended = self.settle_module_entry(&ctx, mod_name, source, &interrupted, &cancelled);
+            if outermost {
+                self.flush_rejections(&ctx);
             }
-
-            harvest_named_exports(&ctx, &evaluated)
+            ended
         });
         self.library_registry.load_phase.store(false, Ordering::Relaxed);
 
         result
+    }
+
+    fn settle_module_entry(
+        &self,
+        ctx: &Ctx<'_>,
+        mod_name: &str,
+        source: &str,
+        interrupted: &Arc<AtomicBool>,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let declared = match Module::declare(ctx.clone(), "xript:mod-entry", source) {
+            Ok(m) => m,
+            Err(_) => {
+                return Err(module_eval_error(ctx, mod_name, cancelled, interrupted));
+            }
+        };
+
+        let (evaluated, promise) = match declared.eval() {
+            Ok(pair) => pair,
+            Err(_) => {
+                return Err(module_eval_error(ctx, mod_name, cancelled, interrupted));
+            }
+        };
+
+        loop {
+            match promise.state() {
+                PromiseState::Pending => {
+                    if !ctx.execute_pending_job() {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return Err(XriptError::Cancelled);
+                        }
+                        if interrupted.load(Ordering::Relaxed) {
+                            return Err(XriptError::ExecutionLimit {
+                                limit: "timeout_ms".into(),
+                            });
+                        }
+                        return Err(XriptError::ModEntry {
+                            mod_name: mod_name.to_string(),
+                            message: "module top-level await never settled (no pending jobs left)".into(),
+                        });
+                    }
+                }
+                PromiseState::Resolved => break,
+                PromiseState::Rejected => {
+                    let _ = promise.result::<Value>();
+                    let rejection = ctx.catch();
+                    return Err(XriptError::ModEntry {
+                        mod_name: mod_name.to_string(),
+                        message: format_rejection(ctx, &rejection),
+                    });
+                }
+            }
+        }
+
+        harvest_named_exports(ctx, &evaluated)
     }
 
     /// Invokes a host-invokable export the entry script registered via
@@ -2466,6 +2950,57 @@ impl XriptRuntime {
         });
     }
 
+    /// The names registered in one mod's export namespace, in registration
+    /// order. Read element by element so nothing a mod planted on the array
+    /// prototype runs while the host reads.
+    fn export_names(&self, owner: &str) -> Vec<String> {
+        self.with_context(|ctx| -> rquickjs::Result<Vec<String>> {
+            let names: rquickjs::Array =
+                crate::internals::get::<Function>(&ctx, "exportNames")?.call((owner,))?;
+            let mut out = Vec::with_capacity(names.len());
+            for index in 0..names.len() {
+                let value: Value = names.get(index)?;
+                if let Some(name) = value.as_string() {
+                    out.push(name.to_string()?);
+                }
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Checks every export the mod's fills name against what its entry
+    /// registered, under the export reference policy. Returns the error to
+    /// return under [`ExportRefPolicy::Throw`](crate::ExportRefPolicy::Throw).
+    fn check_export_refs(
+        &self,
+        mod_instance: &mut crate::fragment::ModInstance,
+        hook_fills: &[crate::fragment::HookFillDecl],
+        command_fills: &[crate::commands::CommandFill],
+    ) -> Option<XriptError> {
+        let declarations: Vec<crate::manifest::FragmentDeclaration> =
+            mod_instance.fragments.iter().map(|f| f.declaration.clone()).collect();
+        let missing: Vec<crate::mod_load::ExportReference> =
+            crate::mod_load::mod_export_references(&declarations, hook_fills, command_fills)
+                .into_iter()
+                .filter(|reference| !mod_instance.exports().contains(&reference.export))
+                .collect();
+        let first = missing.first()?;
+        let Some(policy) = self.export_refs else {
+            let (message, replacement) = crate::mod_load::unchecked_export_ref_notice(&mod_instance.name, &first.export);
+            self.deprecations.raise("unchecked-export-ref", message, replacement);
+            return None;
+        };
+        for reference in &missing {
+            let diagnostic = crate::mod_load::missing_export_diagnostic(&mod_instance.name, reference);
+            self.record_mod_diagnostic(mod_instance, diagnostic);
+        }
+        (policy == crate::mod_load::ExportRefPolicy::Throw).then(|| XriptError::ModEntry {
+            mod_name: mod_instance.name.clone(),
+            message: crate::mod_load::missing_exports_message(&mod_instance.name, &missing),
+        })
+    }
+
     fn set_export_owner(&self, owner: Option<&str>) {
         let owner = owner.unwrap_or("");
         let _ = self.with_context(|ctx| {
@@ -2492,6 +3027,20 @@ impl XriptRuntime {
         owner: Option<&str>,
         timeout_override_ms: Option<u64>,
     ) -> Result<serde_json::Value> {
+        self.invoke_export_keeping(name, args, owner, timeout_override_ms, None).await
+    }
+
+    /// [`invoke_export_in_async`](Self::invoke_export_in_async), and when the
+    /// export throws or its promise rejects, `thrown` receives that value's
+    /// own `name`, `message` and `stack`, read as the export's owner.
+    async fn invoke_export_keeping(
+        &self,
+        name: &str,
+        args: &[serde_json::Value],
+        owner: Option<&str>,
+        timeout_override_ms: Option<u64>,
+        thrown: Option<Arc<Mutex<Option<crate::hook_error::Described>>>>,
+    ) -> Result<serde_json::Value> {
         if let Some(owner) = owner
             && let Some(cap) = self.denied_capability(owner, name)
         {
@@ -2502,17 +3051,26 @@ impl XriptRuntime {
         }
 
         let _caller = self.caller.enter(owner.map(str::to_string));
-        in_call!(self, timeout_override_ms, |ctx, flags| {
-            crate::dispatch::invoke_export(ctx, flags, name, owner, args)
+        in_call!(self, timeout_override_ms, |ctx, flags| async {
+            let keep = match thrown.clone() {
+                Some(slot) => Some(crate::hook_error::keeper(ctx, slot).map_err(|e| XriptError::Engine(e.to_string()))?),
+                None => None,
+            };
+            crate::dispatch::invoke_export(ctx, flags, name, owner, args, keep.as_ref()).await
         })
     }
 
     /// Fires a host-declared hook, invoking every registered sandbox handler in
-    /// registration order with the spread payload (object payloads spread to
-    /// positional args per the hook's declared params, anything else passed as a
-    /// single argument), then its hook fills. Per-handler errors are swallowed to
-    /// `undefined`; the collected results are returned in registration order. An
-    /// unknown hook id fires nothing and returns an empty list.
+    /// registration order with the spread payload (a payload of one plain
+    /// object passes that object's values in key order, without consulting the
+    /// hook's declared params; anything else is the argument list as given),
+    /// then its hook fills. A handler that returns a promise
+    /// has it settled before its result is read, as a promise result of
+    /// [`execute`](Self::execute) is. A handler that throws, or whose promise
+    /// rejects or never settles, yields `undefined` and is reported to
+    /// [`RuntimeOptions::on_hook_error`]; the collected results are returned in
+    /// registration order. An unknown hook id fires nothing and returns an
+    /// empty list.
     ///
     /// Every handler of a phased hook runs here, whatever phase it registered
     /// for; [`fire_hook_phase`](Self::fire_hook_phase) runs one phase alone.
@@ -2535,7 +3093,8 @@ impl XriptRuntime {
     }
 
     /// [`fire_hook`](Self::fire_hook) as a future. Handlers run in registration
-    /// order and their return values are collected as they are, unawaited.
+    /// order, all within the fire; only then is each promise one returned
+    /// awaited, under the fire's budget on an async-mode runtime.
     pub async fn fire_hook_async(&self, hook: &str, payload: &[serde_json::Value]) -> Result<Vec<serde_json::Value>> {
         Ok(untag(self.fire_hook_tagged_async(hook, payload).await?))
     }
@@ -2606,6 +3165,34 @@ impl XriptRuntime {
             .collect())
     }
 
+    /// Reports a hook fill whose export invocation failed.
+    /// Reports a hook fill that failed: by the value its export threw or
+    /// rejected with, when there was one, else by the runtime's own error.
+    fn report_fill_failure(&self, hook: &str, mod_name: &str, error: XriptError, thrown: Option<crate::hook_error::Described>) {
+        let Some(sink) = self.on_hook_error.as_ref() else {
+            return;
+        };
+        let (name, message, stack) = match (thrown, error) {
+            (Some(thrown), _) => thrown,
+            (None, XriptError::Invoke { message, .. }) => ("InvokeError".to_string(), message, None),
+            (None, error @ XriptError::CapabilityDenied { .. }) => ("CapabilityDeniedError".to_string(), error.to_string(), None),
+            (None, error @ XriptError::ExecutionLimit { .. }) => ("ExecutionLimitError".to_string(), error.to_string(), None),
+            (None, other) => ("Error".to_string(), other.to_string(), None),
+        };
+        crate::hook_error::send(
+            Some(sink),
+            &crate::hook_error::HookError {
+                kind: crate::hook_error::HookErrorKind::Hook,
+                id: hook.to_string(),
+                phase: None,
+                mod_id: Some(mod_name.to_string()),
+                name,
+                message,
+                stack,
+            },
+        );
+    }
+
     /// [`fire_hook_with`](Self::fire_hook_with), keeping each handler's
     /// registration sequence for a pool to merge by.
     pub(crate) async fn fire_hook_ordered(&self, hook: &str, fire: &HookFire) -> Result<Vec<OrderedResult>> {
@@ -2653,10 +3240,18 @@ impl XriptRuntime {
                 continue;
             }
             let args = fire.fill_args();
-            let value = self
-                .invoke_export_in_async(&fill.handler, &args, Some(&fill.mod_name), fill_budget)
+            let thrown = Arc::new(Mutex::new(None));
+            let value = match self
+                .invoke_export_keeping(&fill.handler, &args, Some(&fill.mod_name), fill_budget, Some(thrown.clone()))
                 .await
-                .unwrap_or_else(|_| self.undefined_value());
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    let thrown = thrown.lock().unwrap_or_else(|p| p.into_inner()).take();
+                    self.report_fill_failure(hook, &fill.mod_name, error, thrown);
+                    self.undefined_value()
+                }
+            };
             args.into_iter().for_each(crate::value::discard);
             results.push(OrderedResult {
                 seq: None,
@@ -2672,8 +3267,9 @@ impl XriptRuntime {
 
     /// Emits a host-declared broadcast event, delivering the payload to every
     /// `events.on` subscriber in registration order. Shares the hook fan-out
-    /// contract: object payloads spread to positional args, errors swallowed to
-    /// `undefined`, results collected in order. An unknown or undeclared event id
+    /// contract: object payloads spread to positional args, a throwing handler
+    /// yields `undefined` and is reported to [`RuntimeOptions::on_hook_error`],
+    /// results collected in order. An unknown or undeclared event id
     /// delivers to nobody and returns an empty list.
     ///
     /// Fails with [`XriptError::HostEvents`] under
@@ -2717,9 +3313,23 @@ impl XriptRuntime {
             return self.emit_stepped(peer, event, payload).await;
         }
         let _restore = self.caller.restore_point();
-        in_call!(self, None, |ctx, flags| {
-            crate::dispatch::emit(ctx, flags, &self.bus_token, event, payload)
+        let report = self.event_report(event);
+        let report = &report;
+        let host_started = !self.reentering();
+        in_call!(self, None, |ctx, flags| async {
+            let _fire = self.caller.host_fire(host_started);
+            crate::dispatch::emit(ctx, flags, &self.bus_token, event, payload, &self.caller, report).await
         })
+    }
+
+    /// Where an emit reports a subscriber's promise that rejected or never settled.
+    fn event_report<'a>(&'a self, event: &'a str) -> crate::dispatch::FireReport<'a> {
+        crate::dispatch::FireReport {
+            sink: self.on_hook_error.as_ref(),
+            kind: crate::hook_error::HookErrorKind::Event,
+            hook: event,
+            phase: None,
+        }
     }
 
     /// A host emit on a yielding runtime that shares its bus: the kernel walks
@@ -2748,15 +3358,16 @@ impl XriptRuntime {
             }
             Ok(left)
         };
+        let host_started = !self.reentering();
         let begun = self
-            .bus_step(remaining()?, crate::dispatch::BusStep::Begin { event, payload })
+            .bus_step(remaining()?, host_started, crate::dispatch::BusStep::Begin { event, payload })
             .await?;
         let session = begun.as_i64().unwrap_or(-1);
         if session < 0 {
             return Ok(Vec::new());
         }
         loop {
-            let next = self.bus_step(remaining()?, crate::dispatch::BusStep::Step { session }).await?;
+            let next = self.bus_step(remaining()?, host_started, crate::dispatch::BusStep::Step { session }).await?;
             let next: serde_json::Value =
                 serde_json::from_str(next.as_str().unwrap_or("{}")).unwrap_or(serde_json::Value::Null);
             let (Some(worker), Some(request)) = (
@@ -2767,21 +3378,26 @@ impl XriptRuntime {
             };
             let asked = peer.hub.call(worker as usize, request);
             let outcome = AwaitAnswer::new(peer.hub.clone(), asked, deadline, &remaining).await?;
-            self.bus_step(remaining()?, crate::dispatch::BusStep::Resume { session, outcome: &outcome })
+            self.bus_step(remaining()?, host_started, crate::dispatch::BusStep::Resume { session, outcome: &outcome })
                 .await?;
         }
         let missing = self.undefined_value();
         let token = self.bus_token.as_str();
+        let report = self.event_report(event);
+        let report = &report;
         in_call!(self, Some(remaining()?), |ctx, flags| {
-            crate::dispatch::bus_finish(ctx, flags, token, session, &missing)
+            crate::dispatch::bus_finish(ctx, flags, token, session, &missing, &self.caller, report)
         })
     }
 
     /// One step of [`emit_stepped`](Self::emit_stepped), on a budget of its own.
     #[cfg(feature = "threads")]
-    async fn bus_step(&self, budget_ms: u64, step: crate::dispatch::BusStep<'_>) -> Result<serde_json::Value> {
+    async fn bus_step(&self, budget_ms: u64, host_started: bool, step: crate::dispatch::BusStep<'_>) -> Result<serde_json::Value> {
         let token = self.bus_token.as_str();
-        in_call!(self, Some(budget_ms), |ctx, flags| crate::dispatch::bus_step(ctx, flags, token, step))
+        in_call!(self, Some(budget_ms), |ctx, flags| async {
+            let _fire = self.caller.host_fire(host_started);
+            crate::dispatch::bus_step(ctx, flags, token, step).await
+        })
     }
 
     /// Cancels every event subscription `mod_id` holds and returns how many
@@ -2825,8 +3441,17 @@ impl XriptRuntime {
         args: &HookArgs,
         budget_ms: Option<u64>,
     ) -> Result<Vec<OrderedResult>> {
-        in_call!(self, budget_ms, |ctx, flags| {
-            crate::dispatch::fire_hooks(ctx, flags, &self.caller, registry, id, phase, args)
+        let report = crate::dispatch::FireReport {
+            sink: self.on_hook_error.as_ref(),
+            kind: crate::hook_error::HookErrorKind::Hook,
+            hook: id,
+            phase,
+        };
+        let report = &report;
+        let host_started = !self.reentering();
+        in_call!(self, budget_ms, |ctx, flags| async {
+            let _fire = self.caller.host_fire(host_started);
+            crate::dispatch::fire_hooks(ctx, flags, &self.caller, registry, id, phase, args, report).await
         })
     }
 
@@ -3014,6 +3639,11 @@ impl XriptRuntime {
         self.debug.as_ref()
     }
 
+    /// Runs every handler registered for `lifecycle` of `fragment_id` and
+    /// returns the operations they queued. A handler that throws stops only
+    /// itself: the ops it queued before throwing stay, the handlers after it
+    /// still run, and the throw is reported to
+    /// [`RuntimeOptions::on_hook_error`].
     pub fn fire_fragment_hook(
         &self,
         fragment_id: &str,
@@ -3031,10 +3661,12 @@ impl XriptRuntime {
         bindings: Option<&serde_json::Value>,
     ) -> Result<Vec<crate::fragment::ops::FragmentOp>> {
         let key = format!("fragment:{lifecycle}:{fragment_id}");
-        let bindings = bindings.map(crate::value::copy).unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-        let (key, held) = (key.as_str(), &bindings);
+        let bindings = bindings.map(crate::value::copy);
+        let (key, held) = (key.as_str(), bindings.as_ref());
         let raw = in_call!(self, None, |ctx, flags| fire_fragment_handlers(ctx, flags, key, held));
-        crate::value::discard(bindings);
+        if let Some(bindings) = bindings {
+            crate::value::discard(bindings);
+        }
         let raw = raw?;
 
         let profile = self.fragment_profile(fragment_id);
@@ -3090,10 +3722,13 @@ async fn fire_fragment_handlers<'js>(
     ctx: &Ctx<'js>,
     flags: &CallFlags,
     key: &str,
-    bindings: &serde_json::Value,
+    bindings: Option<&serde_json::Value>,
 ) -> Result<Vec<serde_json::Value>> {
     let fire: Function = crate::internals::get(ctx, "fireFragment").map_err(|e| XriptError::Engine(e.to_string()))?;
-    let bindings = crate::marshal::host_to_js(ctx, bindings).map_err(XriptError::Script)?;
+    let bindings = match bindings {
+        Some(bindings) => crate::marshal::host_to_js(ctx, bindings).map_err(XriptError::Script)?,
+        None => Value::new_undefined(ctx.clone()),
+    };
     let ops: Value = fire.call((key, bindings)).map_err(|_| flags.thrown(ctx))?;
     drain_jobs(ctx);
     match crate::marshal::try_to_plain_json(ctx, &ops) {
@@ -3148,7 +3783,6 @@ fn harvest_named_exports<'js>(
 
 fn remove_dangerous_globals(ctx: &Ctx<'_>) -> Result<()> {
     let script = r#"
-        delete globalThis.eval;
         (function () {
             var refuse = function () {
                 throw new TypeError("Function constructor is not permitted. Dynamic code generation is disabled in xript.");
@@ -3160,20 +3794,37 @@ fn remove_dangerous_globals(ctx: &Ctx<'_>) -> Result<()> {
                 Object.getPrototypeOf(async function* () {}),
             ];
             for (var i = 0; i < prototypes.length; i++) {
-                Object.defineProperty(prototypes[i], 'constructor', { value: refuse, writable: true, configurable: true });
+                Object.defineProperty(prototypes[i], 'constructor', { __proto__: null, value: refuse, writable: true, configurable: true });
             }
+            globalThis.Function = refuse;
+            globalThis.eval = function () {
+                throw new TypeError("eval() is not permitted. Dynamic code generation is disabled in xript.");
+            };
+            delete globalThis.performance;
+            delete globalThis.DOMException;
         })();
-        if (typeof globalThis.Function !== 'undefined') {
-            Object.defineProperty(globalThis, 'Function', {
-                get: function() { throw new TypeError("Function constructor is not permitted. Dynamic code generation is disabled in xript."); },
-                configurable: false
-            });
-        }
     "#;
-    ctx.eval::<(), _>(script)
+    crate::bytecode::eval_internal::<()>(ctx, script)
+        .map_err(|e| XriptError::Engine(e.to_string()))?;
+    ctx.eval::<(), _>(QUEUE_MICROTASK)
         .map_err(|e| XriptError::Engine(e.to_string()))?;
     Ok(())
 }
+
+/// `queueMicrotask` with the standard semantics, on the engine's own job
+/// queue: the callback runs as a promise reaction would, in order with promise
+/// jobs. A callback that throws neither fails the code that queued it nor
+/// stops the microtasks after it. Replaces the engine's native one so the
+/// behavior is the same text in every runtime.
+const QUEUE_MICROTASK: &str = r#"
+    (function (resolved, then, apply, defineProperty, TypeErrorCtor) {
+        var queueMicrotask = function queueMicrotask(callback) {
+            if (typeof callback !== "function") throw new TypeErrorCtor("queueMicrotask() needs a function to call.");
+            apply(then, resolved, [function () { try { callback(); } catch (e) {} }]);
+        };
+        defineProperty(globalThis, "queueMicrotask", { __proto__: null, value: queueMicrotask, writable: true, enumerable: false, configurable: true });
+    })(Promise.resolve(), Promise.prototype.then, Reflect.apply, Object.defineProperty, TypeError);
+"#;
 
 /// The console's formatter: each argument as the one line of text a string
 /// handler receives (see `spec/console-tests.json`), never throwing for what
@@ -3198,6 +3849,37 @@ const CONSOLE_FORMAT: &str = r#"(function () {
     var NAMED = ['name', 'message', 'stack'];
     var SKIP = {};
     var MAX_DEPTH = 1024;
+    var reflectGet = Reflect.get;
+    var setProto = Object.setPrototypeOf;
+    var sharedProtos = [Object.prototype, Array.prototype, protoOf(function () {})];
+    function isShared(target) {
+        return target === sharedProtos[0] || target === sharedProtos[1] || target === sharedProtos[2];
+    }
+    function sharedHolds(key) {
+        return ownDescriptor(sharedProtos[0], key) !== undefined || ownDescriptor(sharedProtos[1], key) !== undefined
+            || (key !== 'name' && ownDescriptor(sharedProtos[2], key) !== undefined);
+    }
+    function unshared(v, key) {
+        if (!sharedHolds(key)) return v[key];
+        var target = typeof v === 'object' || typeof v === 'function' ? v : protoOf(v);
+        for (; target !== null && !isShared(target); target = protoOf(target)) {
+            if (ownDescriptor(target, key) !== undefined) return reflectGet(target, key, v);
+        }
+        return undefined;
+    }
+    function bareList() {
+        var list = [];
+        setProto(list, null);
+        return list;
+    }
+    var sourceText = sharedProtos[2].toString;
+    var toPrimitiveKey = Symbol.toPrimitive;
+    function functionText(fn) {
+        var convert = unshared(fn, toPrimitiveKey);
+        if (typeof convert === 'function') return text(reflectApply(convert, fn, ['string']));
+        convert = unshared(fn, 'toString');
+        return text(reflectApply(typeof convert === 'function' ? convert : sourceText, fn, []));
+    }
     function unwrap(v) {
         for (var i = 0; i < unwrappers.length; i++) {
             try { return reflectApply(unwrappers[i], v, []); } catch (e) {}
@@ -3207,6 +3889,7 @@ const CONSOLE_FORMAT: &str = r#"(function () {
     function findDescriptor(v, key) {
         var steps = 0;
         for (var target = v; target !== null; target = protoOf(target)) {
+            if (isShared(target) && sharedHolds(key)) return undefined;
             var descriptor = ownDescriptor(target, key);
             if (descriptor !== undefined) return descriptor;
             if (++steps > MAX_DEPTH) throw new RangeErrorCtor('prototype chain is longer than ' + MAX_DEPTH);
@@ -3233,7 +3916,7 @@ const CONSOLE_FORMAT: &str = r#"(function () {
     }
     function prepare(v, key, top) {
         if (v !== null && (typeof v === 'object' || typeof v === 'bigint' || (typeof v === 'function' && !top))) {
-            var toJSON = v.toJSON;
+            var toJSON = unshared(v, 'toJSON');
             if (typeof toJSON === 'function') {
                 try { v = reflectApply(toJSON, v, [key]); } catch (e) {}
             }
@@ -3252,7 +3935,7 @@ const CONSOLE_FORMAT: &str = r#"(function () {
             case 'boolean': return v ? 'true' : 'false';
             case 'bigint': return text(v) + 'n';
             case 'symbol': return top ? text(v) : SKIP;
-            case 'function': return top ? text(v) : SKIP;
+            case 'function': return top ? functionText(v) : SKIP;
         }
         if (v === null) return 'null';
         for (var a = 0; a < ancestors.length; a++) {
@@ -3289,7 +3972,7 @@ const CONSOLE_FORMAT: &str = r#"(function () {
                     var named = NAMED[n];
                     if (emitted[named] === true) continue;
                     var copied;
-                    try { copied = source[named]; } catch (e) { continue; }
+                    try { copied = unshared(source, named); } catch (e) { continue; }
                     if (copied === undefined) continue;
                     var depth = ancestors.length;
                     var prepared, rendered;
@@ -3319,8 +4002,8 @@ const CONSOLE_FORMAT: &str = r#"(function () {
     function describe(thrown) {
         if (thrown !== null && typeof thrown === 'object') {
             var header = create(null);
-            try { header.name = thrown.name; } catch (e) {}
-            try { header.message = thrown.message; } catch (e) {}
+            try { header.name = unshared(thrown, 'name'); } catch (e) {}
+            try { header.message = unshared(thrown, 'message'); } catch (e) {}
             return errorHeader(header);
         }
         try {
@@ -3334,7 +4017,7 @@ const CONSOLE_FORMAT: &str = r#"(function () {
             if (typeof v === 'string') return v;
             var header = v !== null && typeof v === 'object' && v instanceof ErrorCtor ? create(null) : null;
             var source = needsNamed(v) ? v : null;
-            var rendered = emit(prepare(v, '', true), [], true, source, header);
+            var rendered = emit(prepare(v, '', true), bareList(), true, source, header);
             if (header !== null) return errorHeader(header);
             return rendered === SKIP ? 'undefined' : rendered;
         } catch (e) {
@@ -3352,10 +4035,12 @@ const CONSOLE_FORMAT: &str = r#"(function () {
 
 fn register_console<'js>(ctx: &Ctx<'js>, console: ConsoleHandler) -> Result<()> {
     let console_obj = Object::new(ctx.clone()).map_err(|e| XriptError::Engine(e.to_string()))?;
-    let factory: Function = ctx.eval(CONSOLE_FORMAT).map_err(|e| XriptError::Engine(e.to_string()))?;
+    let factory: Function =
+        crate::bytecode::eval_internal(ctx, CONSOLE_FORMAT).map_err(|e| XriptError::Engine(e.to_string()))?;
     let wrap: Function = factory.call(()).map_err(|e| XriptError::Engine(e.to_string()))?;
 
     let handler = Arc::new(console);
+    crate::notice::install(ctx, handler.clone());
 
     let methods: [(&str, LogSeverity); 6] = [
         ("trace", LogSeverity::Trace),
@@ -3404,6 +4089,16 @@ const EXPORTS_SURFACE: &str = r#"
     };
     internals.exportOwner = function () { return exportOwner; };
     internals.exportBucket = function () { return exportsByOwner[exportOwner]; };
+    internals.exportNames = function (owner) {
+        var names = [];
+        var bucket = exportsByOwner[typeof owner === "string" ? owner : ""];
+        if (bucket === undefined) return names;
+        var keys = objectKeys(bucket);
+        for (var i = 0; i < keys.length; i++) {
+            if (typeof bucket[keys[i]] === "function") append(names, keys[i]);
+        }
+        return names;
+    };
     var exportsNs = objectFreeze({
         register: function (name, fn) {
             if (typeof name !== "string") throw new ErrorCtor("xript.exports.register: name must be a string");
@@ -3431,6 +4126,8 @@ const HOOKS_SURFACE: &str = r#"
     var registry = objectCreate(null);
     var fragments = objectCreate(null);
     var currentOwner = internals.exportOwner;
+    var arraySplice = Array.prototype.splice;
+    var registered = 0;
     var hooksObj = {};
     function registrar(hook, phase, denied) {
         if (denied !== null) {
@@ -3440,13 +4137,46 @@ const HOOKS_SURFACE: &str = r#"
         var list = registry[hook];
         if (phase === null) {
             return function (handler) {
-                append(list, { seq: nextSeq(hook), modId: currentOwner(), handler: handler });
+                registered += 1;
+                append(list, { __proto__: null, seq: nextSeq(hook), modId: currentOwner(), handler: handler, mark: registered });
             };
         }
         return function (handler) {
-            append(list, { seq: nextSeq(hook), phase: phase, modId: currentOwner(), handler: handler });
+            registered += 1;
+            append(list, { __proto__: null, seq: nextSeq(hook), phase: phase, modId: currentOwner(), handler: handler, mark: registered });
         };
     }
+    function dropSince(lists, modId, mark) {
+        var ids = objectKeys(lists);
+        for (var i = 0; i < ids.length; i++) {
+            var list = lists[ids[i]];
+            for (var j = list.length - 1; j >= 0; j--) {
+                if (list[j].modId === modId && list[j].mark > mark) reflectApply(arraySplice, list, [j, 1]);
+            }
+        }
+    }
+    var loadMarks = objectCreate(null);
+    internals.markLoad = function (modId) {
+        var bucket = internals.exports[modId];
+        var saved = undefined;
+        if (bucket !== undefined) {
+            saved = objectCreate(null);
+            var names = objectKeys(bucket);
+            for (var i = 0; i < names.length; i++) put(saved, names[i], bucket[names[i]]);
+        }
+        put(loadMarks, modId, { __proto__: null, handlers: registered, exports: saved });
+    };
+    internals.keepLoad = function (modId) {
+        put(loadMarks, modId, undefined);
+    };
+    internals.refuseLoad = function (modId) {
+        var mark = loadMarks[modId];
+        put(loadMarks, modId, undefined);
+        if (mark === undefined) return;
+        dropSince(registry, modId, mark.handlers);
+        dropSince(fragments, modId, mark.handlers);
+        put(internals.exports, modId, mark.exports === undefined ? objectCreate(null) : mark.exports);
+    };
     for (var i = 0; i < spec.length; i++) {
         var hook = spec[i];
         put(registry, hook.name, []);
@@ -3465,7 +4195,14 @@ const HOOKS_SURFACE: &str = r#"
         return function (fragmentId, handler) {
             var key = "fragment:" + lifecycle + ":" + fragmentId;
             if (fragments[key] === undefined) put(fragments, key, []);
-            append(fragments[key], handler);
+            var entry = objectCreate(null);
+            registered += 1;
+            put(entry, "mark", registered);
+            put(entry, "handler", handler);
+            put(entry, "modId", currentOwner());
+            put(entry, "fragmentId", toText(fragmentId));
+            put(entry, "lifecycle", lifecycle);
+            append(fragments[key], entry);
         };
     }
     var lifecycles = ["mount", "unmount", "update", "suspend", "resume"];
@@ -3495,16 +4232,22 @@ const HOOKS_SURFACE: &str = r#"
         if (list === undefined) return ops;
         for (var i = 0; i < list.length; i++) {
             var proxy = {
-                toggle: function (sel, cond) { append(ops, { op: "toggle", selector: sel, value: !!cond }); },
-                addClass: function (sel, cls) { append(ops, { op: "addClass", selector: sel, value: cls }); },
-                removeClass: function (sel, cls) { append(ops, { op: "removeClass", selector: sel, value: cls }); },
-                setText: function (sel, txt) { append(ops, { op: "setText", selector: sel, value: txt }); },
-                setAttr: function (sel, attr, val) { append(ops, { op: "setAttr", selector: sel, attr: attr, value: val }); },
-                removeAttr: function (sel, attr) { append(ops, { op: "removeAttr", selector: sel, attr: attr }); },
-                setProp: function (sel, prop, val) { append(ops, { op: "setProp", selector: sel, prop: prop, value: val }); },
-                replaceChildren: function (sel, children) { append(ops, { op: "replaceChildren", selector: sel, value: children }); }
+                toggle: function (sel, cond) { append(ops, { __proto__: null, op: "toggle", selector: sel, value: !!cond }); },
+                addClass: function (sel, cls) { append(ops, { __proto__: null, op: "addClass", selector: sel, value: cls }); },
+                removeClass: function (sel, cls) { append(ops, { __proto__: null, op: "removeClass", selector: sel, value: cls }); },
+                setText: function (sel, txt) { append(ops, { __proto__: null, op: "setText", selector: sel, value: txt }); },
+                setAttr: function (sel, attr, val) { append(ops, { __proto__: null, op: "setAttr", selector: sel, attr: attr, value: val }); },
+                removeAttr: function (sel, attr) { append(ops, { __proto__: null, op: "removeAttr", selector: sel, attr: attr }); },
+                setProp: function (sel, prop, val) { append(ops, { __proto__: null, op: "setProp", selector: sel, prop: prop, value: val }); },
+                replaceChildren: function (sel, children) { append(ops, { __proto__: null, op: "replaceChildren", selector: sel, value: children }); }
             };
-            reflectApply(list[i], undefined, [bindings, proxy]);
+            var entry = list[i];
+            try {
+                reflectApply(entry.handler, undefined, [bindings, proxy]);
+            } catch (e) {
+                var report = internals.reportFailure;
+                if (typeof report === "function") report("fragment", entry.fragmentId, entry.lifecycle, entry.modId, e);
+            }
         }
         return ops;
     };
@@ -3580,9 +4323,9 @@ const SEAL: &str = r#"
         var isData = ownDescriptor(descriptor, "value") !== undefined;
         if (descriptor.configurable) {
             if (isData) {
-                defineProperty(globalThis, name, { value: descriptor.value, writable: false, enumerable: descriptor.enumerable, configurable: false });
+                defineProperty(globalThis, name, { __proto__: null, value: descriptor.value, writable: false, enumerable: descriptor.enumerable, configurable: false });
             } else {
-                defineProperty(globalThis, name, { get: descriptor.get, set: descriptor.set, enumerable: descriptor.enumerable, configurable: false });
+                defineProperty(globalThis, name, { __proto__: null, get: descriptor.get, set: descriptor.set, enumerable: descriptor.enumerable, configurable: false });
             }
         }
         if (frozenHolders[name] === true && isData) {
@@ -3709,11 +4452,12 @@ fn register_bindings(
     ctx: &Ctx<'_>,
     manifest: &Manifest,
     host_bindings: HostBindings,
+    provided: HashSet<String>,
     granted: &HashSet<String>,
     audit: &Option<AuditSink>,
     probe: &Arc<RuntimeProbe>,
 ) -> Result<()> {
-    presence::install_probe(ctx, manifest, &host_bindings)?;
+    presence::install_probe(ctx, provided)?;
     let Some(ref bindings) = manifest.bindings else {
         return Ok(());
     };
@@ -3807,11 +4551,18 @@ fn register_namespace_binding(
 
     let ns_obj = build_namespace_object(ctx, name, &ns_def.members, &host_view, host_bindings, granted, audit, probe)?;
 
-    define_value(&ctx.globals(), name, ns_obj.clone())
+    define_value(&ctx.globals(), name, ns_obj)
         .map_err(|e| XriptError::Engine(e.to_string()))?;
 
-    deep_freeze(ctx, ns_obj)?;
+    Ok(())
+}
 
+/// `Object.freeze(object)`, called natively.
+fn freeze_object(ctx: &Ctx<'_>, object: &Object<'_>) -> Result<()> {
+    // SAFETY: the context and the object are both live for the call.
+    if unsafe { rquickjs::qjs::JS_FreezeObject(ctx.as_raw().as_ptr(), object.as_raw()) } < 0 {
+        return Err(XriptError::Engine(format_rejection(ctx, &ctx.catch())));
+    }
     Ok(())
 }
 
@@ -3872,12 +4623,16 @@ fn build_namespace_object<'js>(
                     audit,
                     probe,
                 )?;
+                if value.is_object() && !value.is_function() {
+                    deep_freeze(ctx, value.clone())?;
+                }
                 define_value(&ns_obj, member_name.as_str(), value)
                     .map_err(|e| XriptError::Engine(e.to_string()))?;
             }
         }
     }
 
+    freeze_object(ctx, &ns_obj)?;
     Ok(ns_obj)
 }
 
@@ -3956,9 +4711,9 @@ fn resolve_namespace_member<'js>(
     Ok(make_missing_function(ctx, full_name)?.into_value())
 }
 
-fn deep_freeze<'js>(ctx: &Ctx<'js>, root: Object<'js>) -> Result<()> {
+fn deep_freeze<'js>(ctx: &Ctx<'js>, root: Value<'js>) -> Result<()> {
     crate::marshal::Kit::of(ctx)
-        .and_then(|kit| kit.deep_freeze(root.into_value()))
+        .and_then(|kit| kit.deep_freeze(root))
         .map_err(|e| XriptError::Engine(e.to_string()))
 }
 
@@ -4011,7 +4766,7 @@ fn read_args<'js>(
         identity.set(Some(scope));
         scope.token(index, binding)
     };
-    match crate::marshal::args_to_json(ctx, args, &mut functions, &token) {
+    match crate::marshal::args_to_json(ctx, args, &mut functions, &token, binding) {
         Ok(read) => Ok((read, functions, identity.get())),
         Err(crate::marshal::CrossError::Thrown(thrown)) => Err(ctx.throw(thrown)),
         Err(crate::marshal::CrossError::Refused(message)) => Err(crate::marshal::throw_binding_error(ctx, binding, &message)),
@@ -4021,7 +4776,7 @@ fn read_args<'js>(
 /// A host value built in the sandbox as `binding`'s answer. A value that
 /// cannot be built fails with an error naming the binding.
 fn answer_to_js<'js>(ctx: &Ctx<'js>, binding: &str, value: serde_json::Value) -> std::result::Result<Value<'js>, String> {
-    let built = crate::retained::host_value_to_js(ctx, &value).map_err(|error| match error {
+    let built = crate::retained::answer_value_to_js(ctx, &value, binding).map_err(|error| match error {
         crate::retained::HostValueError::Marshal(message) => format!("{binding}(): {message}"),
         crate::retained::HostValueError::Callback(error) => error.to_string(),
     });
@@ -4079,7 +4834,7 @@ fn async_binding<'js>(
 ) -> Result<Function<'js>> {
     if probe.yielding() {
         let caller = probe.caller.get().cloned().unwrap_or_default();
-        create_yielding_host_function(ctx, name, f, checks, caller)
+        create_yielding_host_function(ctx, name, f, checks, caller, probe.clone())
     } else {
         create_async_host_function(ctx, name, f, checks)
     }
@@ -4092,21 +4847,23 @@ fn async_binding<'js>(
 /// as they do on a sync runtime, and expire when it does.
 ///
 /// The call that awaited the binding resumes in the caller lane it was running
-/// in, and the job queue is drained there, so the continuation is credited to
-/// its own mod whichever call happens to be driving the runtime when the host
-/// future settles.
+/// in, as the mod that called the binding, and the job queue is drained there,
+/// so the continuation is credited to its own mod whichever call happens to be
+/// driving the runtime when the host future settles, even once the call that
+/// made it has returned.
 fn create_yielding_host_function<'js>(
     ctx: &Ctx<'js>,
     name: &str,
     f: AsyncHostFn,
     checks: &[crate::callback::FunctionParamCheck],
     caller: crate::caller_context::CallerContext,
+    probe: Arc<RuntimeProbe>,
 ) -> Result<Function<'js>> {
     let binding = name.to_string();
     let bridge_fn = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-            if crate::callback::inside_callback() {
+            if crate::callback::inside_callback(&ctx) {
                 return Err(crate::marshal::throw_binding_error(&ctx, &binding, ASYNC_IN_CALLBACK_MESSAGE));
             }
             if crate::reentry::inside() {
@@ -4127,10 +4884,22 @@ fn create_yielding_host_function<'js>(
             let settle_ctx = ctx.clone();
             let caller = caller.clone();
             let lane = caller.active_lane();
+            let owner = caller.current();
+            let park = probe.host_clock().and_then(|clock| clock.parked(lane));
+            if let Some(ref park) = park {
+                park.start();
+            }
             let settle_binding = binding.clone();
+            let work = HostWork::of(&ctx).map(|work| work.begin());
             ctx.spawn(async move {
+                let _work = work;
                 let result = std::future::poll_fn(|cx| scope.run(|| pending.as_mut().poll(cx))).await;
+                if let Some(ref park) = park {
+                    park.settle();
+                }
+                let _running = park.as_ref().map(|park| park.running());
                 let _lane = caller.activate(lane);
+                let _owner = caller.enter(owner);
                 let _ = match scope.outcome(result.as_ref().err().map(String::as_str)) {
                     Some(exception) => reject.call::<_, ()>((exception,)),
                     None => {
@@ -4218,7 +4987,20 @@ impl<R: Fn() -> Result<u64>> Drop for AwaitAnswer<R> {
 /// the continuations a call queued run as that call rather than as whichever
 /// call next drives the runtime.
 pub(crate) fn drain_jobs(ctx: &Ctx<'_>) {
-    while ctx.execute_pending_job() {}
+    loop {
+        // SAFETY: `ctx` is live and its runtime's lock is held for this call.
+        let ran = unsafe {
+            let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+            let mut job_ctx = std::mem::MaybeUninit::<*mut rquickjs::qjs::JSContext>::uninit();
+            rquickjs::qjs::JS_ExecutePendingJob(rt, job_ctx.as_mut_ptr())
+        };
+        if ran < 0 {
+            crate::hook_error::job_threw(ctx);
+        }
+        if ran == 0 {
+            return;
+        }
+    }
 }
 
 fn create_host_function<'js>(
@@ -4255,7 +5037,7 @@ fn create_async_host_function<'js>(
     let bridge_fn = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-            if crate::callback::inside_callback() {
+            if crate::callback::inside_callback(&ctx) {
                 return Err(crate::marshal::throw_binding_error(&ctx, &binding, ASYNC_IN_CALLBACK_MESSAGE));
             }
             let answer = run_bridged_call(&ctx, &binding, &args, |args| {
@@ -4324,29 +5106,69 @@ impl CallFlags {
         self.watch.is_some()
     }
 
-    fn read<'js>(&self, ctx: &Ctx<'js>, value: &Value<'js>) -> Result<serde_json::Value> {
-        result_to_json(ctx, value).map_err(|unread| match unread {
+    fn read<'js>(&self, ctx: &Ctx<'js>, value: &Value<'js>, site: Option<crate::notice::Site<'_>>) -> Result<serde_json::Value> {
+        result_to_json(ctx, value, site).map_err(|unread| match unread {
             Some(refused) => refused,
             None => self.thrown(ctx),
         })
     }
 
+    /// Settles one handler's promise: awaited under the call's budget on an
+    /// async-mode runtime, driven through the job queue on a sync one. A
+    /// deadline or cancellation while waiting is the call's error. A promise
+    /// still pending once nothing is left that could settle it is
+    /// [`Settled::Pending`].
+    pub(crate) async fn settle_promise<'js>(&self, ctx: &Ctx<'js>, promise: Promise<'js>) -> Result<Settled<'js>> {
+        if let Some(ref watch) = self.watch {
+            return match crate::yielding::Abortable::new(crate::yielding::Settling::new(promise, true), watch.clone()).await {
+                Ok(None) => Ok(Settled::Pending),
+                Ok(Some(Ok(value))) => Ok(Settled::Fulfilled(value)),
+                Ok(Some(Err(_))) => {
+                    if let Some(limit) = self.limit() {
+                        return Err(limit);
+                    }
+                    Ok(Settled::Rejected(ctx.catch()))
+                }
+                Err(limit) => Err(limit),
+            };
+        }
+        match resolve_if_promise(ctx, promise.into_value()) {
+            PromiseOutcome::NotPromise(value) | PromiseOutcome::Resolved(value) => Ok(Settled::Fulfilled(value)),
+            PromiseOutcome::Rejected(reason) => Ok(Settled::Rejected(reason)),
+            PromiseOutcome::Pending => match self.limit() {
+                Some(limit) => Err(limit),
+                None => Ok(Settled::Pending),
+            },
+        }
+    }
+
     /// Settles a call's completion value as [`XriptRuntime::execute`] does:
     /// pending jobs drained, a promise awaited, the result read out.
     pub(crate) async fn settle<'js>(&self, ctx: &Ctx<'js>, val: Value<'js>) -> Result<serde_json::Value> {
+        self.settle_at(ctx, val, None).await
+    }
+
+    /// [`CallFlags::settle`], reporting at `site` a built-in in the result
+    /// that crosses as a plain object.
+    pub(crate) async fn settle_at<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        val: Value<'js>,
+        site: Option<crate::notice::Site<'_>>,
+    ) -> Result<serde_json::Value> {
         drain_jobs(ctx);
         if let Some(ref watch) = self.watch {
             let Ok(promise) = Promise::from_value(val.clone()) else {
-                return self.read(ctx, &val);
+                return self.read(ctx, &val, site);
             };
-            return match crate::yielding::Abortable::new(promise.into_future::<Value>(), watch.clone()).await {
-                Ok(Ok(settled)) => self.read(ctx, &settled),
+            return match crate::yielding::Abortable::new(crate::yielding::settled(promise), watch.clone()).await {
+                Ok(Ok(settled)) => self.read(ctx, &settled, site),
                 Ok(Err(_)) => Err(self.thrown(ctx)),
                 Err(limit) => Err(limit),
             };
         }
         match resolve_if_promise(ctx, val) {
-            PromiseOutcome::NotPromise(v) | PromiseOutcome::Resolved(v) => self.read(ctx, &v),
+            PromiseOutcome::NotPromise(v) | PromiseOutcome::Resolved(v) => self.read(ctx, &v, site),
             PromiseOutcome::Rejected(v) => Err(XriptError::Script(format_rejection(ctx, &v))),
             PromiseOutcome::Pending => Err(self.limit().unwrap_or_else(|| {
                 XriptError::Script(
@@ -4355,6 +5177,14 @@ impl CallFlags {
             })),
         }
     }
+}
+
+/// How one handler's promise settled.
+pub(crate) enum Settled<'js> {
+    Fulfilled(Value<'js>),
+    Rejected(Value<'js>),
+    /// Still pending once a sync runtime's job queue ran dry.
+    Pending,
 }
 
 /// Outcome of awaiting a top-level promise. Distinguishing rejection
@@ -4440,8 +5270,12 @@ pub(crate) fn js_value_to_json<'a>(ctx: &Ctx<'a>, val: &Value<'a>) -> serde_json
 /// A script's result read out for the host. `Err(None)` means script threw
 /// while it was read, and the throw is pending on `ctx` for the caller to
 /// catch; `Err(Some(_))` is a value that cannot cross.
-fn result_to_json<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> std::result::Result<serde_json::Value, Option<XriptError>> {
-    match crate::marshal::try_to_json(ctx, value) {
+fn result_to_json<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    site: Option<crate::notice::Site<'_>>,
+) -> std::result::Result<serde_json::Value, Option<XriptError>> {
+    match crate::marshal::try_to_json_at(ctx, value, site) {
         Ok(json) => Ok(json),
         Err(crate::marshal::CrossError::Thrown(thrown)) => {
             let _ = ctx.throw(thrown);

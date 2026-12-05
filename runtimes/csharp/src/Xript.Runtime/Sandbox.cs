@@ -23,20 +23,23 @@ internal sealed class Sandbox : IDisposable
 
     /// <summary>
     /// Whether budgets run on the real clock, with Jint's timeout interval and a cancellation
-    /// timer behind the inline deadline. Off only under <see cref="RuntimeOptions.DeadlineClock"/>,
-    /// where the replaced clock alone decides.
+    /// timer behind the inline deadline. Off under <see cref="RuntimeOptions.DeadlineClock"/>,
+    /// where the replaced clock alone decides, and with <see cref="RuntimeOptions.CountHostTime"/>
+    /// off, where only the inline deadline can leave host time out.
     /// </summary>
     private readonly bool _realTimeBudgets;
     private readonly long _defaultTimeoutMs;
     private readonly long? _hardTimeoutMs;
     /// <summary>
-    /// A runtime-owned token linked to the host's. Jint installs its cancellation constraint
+    /// A runtime-owned token the host's cancels. Jint installs its cancellation constraint
     /// only for a token that can actually be cancelled, so passing the host's
     /// <c>CancellationToken.None</c> straight through left no constraint to swap and no
-    /// per-call deadline. This one is always cancellable, so the lever always exists.
+    /// per-call deadline. This one is always cancellable, so the lever always exists. It is tied
+    /// to the host's token only once construction is done, so a cancelled token never stops
+    /// the runtime's own setup scripts midway; every call after checks it first.
     /// </summary>
     private readonly CancellationTokenSource _constraintLifetime;
-    private readonly DenyExternalModuleLoader _moduleLoader = new();
+    private readonly CancellationTokenRegistration _hostCancellation;    private readonly DenyExternalModuleLoader _moduleLoader = new();
     private readonly IReadOnlyDictionary<string, string> _libraries;
     private readonly HashSet<string> _registeredLibraryModules = [];
     private int _moduleCounter;
@@ -44,19 +47,24 @@ internal sealed class Sandbox : IDisposable
     private readonly Crossing _crossing;
     private readonly JsValue _promiseObserver;
     private readonly SandboxInternals _internals;
+
+    /// <summary>Where swallowed handler failures go; null leaves them unread, as before.</summary>
+    internal Action<HookError>? OnHookError { get; }
+
+    private readonly Action<UnhandledRejection>? _onUnhandledRejection;
+
+    /// <summary>Rejections still without a handler, in the order they rejected, with the mod running at the time.</summary>
+    private readonly List<(JsValue Promise, JsValue Reason, string? Mod)> _unhandled = [];
+
+    /// <summary>How many call budgets are open; the outermost one reports what is still unhandled as it closes.</summary>
+    private int _openCalls;
+
     private static readonly DateTime EpochStart =
         new(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
     internal HashSet<string> GrantedCapabilities { get; }
 
     private readonly EventBus _bus;
-
-    /// <summary>
-    /// Whether the bus defines the <c>events</c> global. A manifest that declares no events and
-    /// a top-level binding named <c>events</c> keeps that binding, as it always has.
-    /// </summary>
-    private static bool InstallsEventsGlobal(Manifest manifest) =>
-        manifest.Events is { Count: > 0 } || manifest.Bindings?.ContainsKey("events") != true;
 
     private readonly bool _hostEvents;
 
@@ -132,22 +140,19 @@ internal sealed class Sandbox : IDisposable
 
         _defaultTimeoutMs = effective.TimeoutMs ?? 5000;
         _hardTimeoutMs = options.HardLimits?.TimeoutMs;
-        // Jint fixes `TimeoutInterval` when the engine is built, so a slot that widens past
-        // the manifest budget would still be cut off by it. The interval is therefore set to
-        // the widest budget any slot could ask for and serves as a backstop; the real
-        // per-call deadline is the cancellation constraint, swapped per call below.
+        // The real-clock backstop behind the per-call deadline is sized to the widest budget any
+        // slot could ask for, so it never cuts a widened slot off early. It is armed once the
+        // constructor's own scripts have run, never before.
         var ceilingMs = WidestBudgetMs(manifest, _defaultTimeoutMs, _hardTimeoutMs);
-        _constraintLifetime = CancellationTokenSource.CreateLinkedTokenSource(options.Cancellation);
+        _constraintLifetime = new CancellationTokenSource();
         _budgetToken = _constraintLifetime.Token;
-        _realTimeBudgets = options.DeadlineClock is null;
+        _realTimeBudgets = options.DeadlineClock is null && options.CountHostTime;
+        _deadline.CountsHostTime = options.CountHostTime;
         if (options.DeadlineClock is { } clock)
             _deadline.Clock = clock;
 
         _engine = new Engine(cfg =>
         {
-            if (!debugEnabled && _realTimeBudgets)
-                cfg.TimeoutInterval(TimeSpan.FromMilliseconds(ceilingMs));
-
             if (effective.MemoryMb is > 0)
                 cfg.LimitMemory(effective.MemoryMb.Value * 1024 * 1024);
 
@@ -176,24 +181,63 @@ internal sealed class Sandbox : IDisposable
             }
 
             cfg.Modules.ModuleLoader = _moduleLoader;
+            // A regex match never reaches a constraint check, so it carries its own timeout, which
+            // Jint bakes into each pattern as it is parsed. Sized like the backstop, a catastrophic
+            // pattern stops near the budget instead of at Jint's ten-second default.
+            cfg.RegexTimeoutInterval(TimeSpan.FromMilliseconds(Math.Max(1, ceilingMs)));
 
-            cfg.Strict();
+            // Scripts run synchronously, so a module's top-level await still pending once the job
+            // queue has run can never settle; refuse it then rather than wait out the budget.
+            cfg.Constraints.PromiseTimeout = TimeSpan.FromMilliseconds(1);
         });
 
         _valueFidelity = options.ValueFidelity;
-        _crossing = new Crossing(_engine, _valueFidelity, Retained);
+        _crossing = new Crossing(_engine, _valueFidelity, Retained) { Notices = new CrossingNotices(options.Console) };
+        // `then` reads the promise's `constructor` to pick its species, and a script can put a
+        // runaway getter there on `Promise.prototype`. An own `constructor` of `undefined`, held
+        // only while `then` runs, makes it fall back to the intrinsic `Promise` without reading
+        // anything a script defined. The box has no prototype, so no planted setter hears a result.
         _promiseObserver = _engine.Evaluate("""
-            (function (apply, then) {
-                return function (promise, box) {
-                    apply(then, promise, [
-                        function (value) { box.state = 1; box.value = value; },
-                        function (reason) { box.state = 2; box.value = reason; }
-                    ]);
+            (function (apply, then, defineProperty, deleteProperty, create) {
+                return function (promise) {
+                    var box = create(null);
+                    box.state = 0;
+                    var shadow = create(null);
+                    shadow.value = undefined;
+                    shadow.writable = true;
+                    shadow.configurable = true;
+                    var shadowed = false;
+                    try {
+                        defineProperty(promise, "constructor", shadow);
+                        shadowed = true;
+                    } catch (e) {}
+                    try {
+                        apply(then, promise, [
+                            function (value) { box.state = 1; box.value = value; },
+                            function (reason) { box.state = 2; box.value = reason; }
+                        ]);
+                    } finally {
+                        if (shadowed) deleteProperty(promise, "constructor");
+                    }
+                    return box;
                 };
-            })(Reflect.apply, Promise.prototype.then)
+            })(Reflect.apply, Promise.prototype.then, Object.defineProperty, Reflect.deleteProperty, Object.create)
             """);
         RemoveDangerousGlobals();
+        Caller.HandlerLeaving = SettleHostFireHandler;
+        Caller.ForeignHandlerEntering = QueueAttributionMarker;
+        _attributionMarker = new Jint.Runtime.Interop.ClrFunction(_engine, "attributionMarker", (_, _) =>
+        {
+            Caller.DemoteInnermost();
+            return JsValue.Undefined;
+        });
         _internals = new SandboxInternals(_engine, Caller);
+        OnHookError = options.OnHookError;
+        if (OnHookError is not null)
+            _internals.SetReporter(new Jint.Runtime.Interop.ClrFunction(_engine, "reportHandlerError", ReportHandlerError));
+        _onUnhandledRejection = options.OnUnhandledRejection;
+        if (_onUnhandledRejection is not null)
+            _engine.Advanced.PromiseRejectionTracker += TrackRejection;
         _internals.InstallErrorClasses();
         RegisterConsole(options.Console);
         RegisterBindings(options.HostBindings, granted, options.Audit);
@@ -202,10 +246,19 @@ internal sealed class Sandbox : IDisposable
         RegisterHooks(hooks, granted);
         _internals.InstallExports();
         _bus = new EventBus(
-            _engine, manifest.Events, granted, Caller, InstallsEventsGlobal(manifest) && !_hostEvents,
-            JsonElementToJsValue, JsValueToJsonElement);
+            _engine, manifest.Events, granted, Caller, !_hostEvents,
+            JsonElementToJsValue, (value, binding) => JsValueToJsonElement(value, binding), OnHookError)
+        {
+            ReadResult = (value, binding, eventId) => JsValueToJsonElement(value, binding, CrossingSite.Event(eventId), copyNamed: true),
+            SettlePromise = (promise, eventId, owner) => SettleHandlerPromise(promise, eventId, null, owner, HookErrorKind.Event),
+        };
         ReportShadowedBindings(shadowable);
         SealGlobals();
+
+        if (!debugEnabled && _realTimeBudgets)
+            _deadline.ArmBackstop(ceilingMs);
+        _hostCancellation = options.Cancellation.Register(
+            static lifetime => ((CancellationTokenSource)lifetime!).Cancel(), _constraintLifetime);
 
         if (debugEnabled)
             DebugSession = new DebugSession(_engine, options.Debug!);
@@ -320,10 +373,13 @@ internal sealed class Sandbox : IDisposable
 
         private readonly CancellationToken _hostToken;
         private readonly (long Deadline, CancellationTokenSource? Source) _previousDeadline;
+        private readonly Action? _resumeHostTime;
 
         internal CallBudget(Sandbox owner, long timeoutMs)
         {
             _owner = owner;
+            _resumeHostTime = owner._deadline.SuspendHost();
+            owner._openCalls++;
             _constraint = owner._engine.Constraints.Find<Jint.Constraints.CancellationConstraint>();
             if (_constraint is null)
                 return;
@@ -344,13 +400,23 @@ internal sealed class Sandbox : IDisposable
         internal bool DeadlineExpired =>
             _source is not null && _source.IsCancellationRequested && !_hostToken.IsCancellationRequested;
 
+        /// <summary>
+        /// Reports the outermost call's unhandled rejections while its budget is still in force,
+        /// then restores the outer budget and resumes host time.
+        /// </summary>
         public void Dispose()
         {
-            if (_source is null) return;
-            _owner._deadline.Restore(_previousDeadline);
-            _owner._budgetToken = _previous;
-            _constraint?.Reset(_previous);
-            _source.Dispose();
+            if (_owner._openCalls == 1)
+                _owner.ReportUnhandledRejections();
+            _owner._openCalls--;
+            if (_source is not null)
+            {
+                _owner._deadline.Restore(_previousDeadline);
+                _owner._budgetToken = _previous;
+                _constraint?.Reset(_previous);
+                _source.Dispose();
+            }
+            _resumeHostTime?.Invoke();
         }
     }
 
@@ -429,15 +495,29 @@ internal sealed class Sandbox : IDisposable
         return Math.Min(requested.Value, cap.Value);
     }
 
+    /// <summary>
+    /// Runs a classic entry script. Its completion value is never read: a promise it ends on is a
+    /// floating promise like any other, reported as unhandled if it rejects.
+    /// </summary>
+    internal void ExecuteEntry(string code)
+    {
+        if (_cancellation.IsCancellationRequested)
+            throw new ExecutionCancelledException();
+
+        Budgeted(() =>
+        {
+            _engine.Evaluate(code);
+            DebugSession?.NotifyTerminated();
+        });
+    }
+
     internal ExecutionResult Execute(string code, string? source = null)
     {
         if (_cancellation.IsCancellationRequested)
             throw new ExecutionCancelledException();
 
         var sw = Stopwatch.StartNew();
-        using var budget = BeginCallBudget(null);
-        var depth = Caller.Depth;
-        try
+        return Budgeted(() =>
         {
             var jsValue = source is null ? _engine.Evaluate(code) : _engine.Evaluate(code, source);
             if (jsValue.IsPromise())
@@ -449,34 +529,58 @@ internal sealed class Sandbox : IDisposable
                     throw new JavaScriptException(settled);
                 jsValue = settled;
             }
-            var value = JsValueToJsonElement(jsValue, "execute");
+            var value = JsValueToJsonElement(jsValue, "execute", CrossingSite.Execute(), copyNamed: true);
             sw.Stop();
             DebugSession?.NotifyTerminated();
             return new ExecutionResult(value, sw.Elapsed.TotalMilliseconds);
-        }
-        catch (ExecutionCanceledException)
-        {
-            if (budget.DeadlineExpired)
-                throw new ExecutionLimitException("timeout_ms");
+        });
+    }
+
+    /// <summary>
+    /// Runs <paramref name="body"/> under a fresh call budget: <paramref name="budgetMs"/> when it
+    /// carries a slot's or hook's own <c>limits.timeout_ms</c>, the manifest's otherwise. A budget
+    /// stop surfaces as <see cref="ExecutionLimitException"/>, or as
+    /// <see cref="ExecutionCancelledException"/> when the host cancelled; no Jint limit exception
+    /// leaves. The caller stack is restored either way, since a stopped script never pops its own
+    /// frames. Every public entry point that runs script goes through here.
+    /// </summary>
+    private T Budgeted<T>(Func<T> body, long? budgetMs = null)
+    {
+        if (_cancellation.IsCancellationRequested)
             throw new ExecutionCancelledException();
-        }
-        catch (TimeoutException)
+
+        var depth = Caller.Depth;
+        using var budget = BeginCallBudget(budgetMs);
+        try
         {
-            throw new ExecutionLimitException("timeout_ms");
+            return body();
         }
-        catch (MemoryLimitExceededException)
+        catch (Exception stop) when (CallbackScope.IsBudgetStop(stop))
         {
-            throw new ExecutionLimitException("memory_mb");
-        }
-        catch (RecursionDepthOverflowException)
-        {
-            throw new ExecutionLimitException("max_stack_depth");
+            throw LimitFailure(stop, budget);
         }
         finally
         {
             Caller.UnwindTo(depth);
         }
     }
+
+    private void Budgeted(Action body, long? budgetMs = null) =>
+        Budgeted<object?>(() =>
+        {
+            body();
+            return null;
+        }, budgetMs);
+
+    /// <summary>What a Jint budget stop surfaces to the host as.</summary>
+    private Exception LimitFailure(Exception stop, CallBudget budget) => stop switch
+    {
+        ExecutionCanceledException when _cancellation.IsCancellationRequested && !budget.DeadlineExpired =>
+            new ExecutionCancelledException(),
+        MemoryLimitExceededException => new ExecutionLimitException("memory_mb"),
+        RecursionDepthOverflowException => new ExecutionLimitException("max_stack_depth"),
+        _ => new ExecutionLimitException("timeout_ms"),
+    };
 
     private void ApproveLibraryImport(string specifier)
     {
@@ -510,39 +614,34 @@ internal sealed class Sandbox : IDisposable
 
         try
         {
-            _engine.Modules.Add(specifier, source);
+            Budgeted(() =>
+            {
+                _engine.Modules.Add(specifier, source);
 
-            ObjectInstance ns;
-            try
-            {
-                ns = _engine.Modules.Import(specifier);
-            }
-            catch (ImportDeniedException)
-            {
-                throw;
-            }
-            catch (JavaScriptException ex)
-            {
-                if (FindImportDenied(ex) is { } denied)
-                    throw denied;
-                throw new ModEntryException(modName, ex.Message);
-            }
-            catch (ExecutionCanceledException)
-            {
-                throw new ExecutionCancelledException();
-            }
-            catch (TimeoutException)
-            {
-                throw new ExecutionLimitException("timeout_ms");
-            }
-            catch (Exception ex)
-            {
-                if (FindImportDenied(ex) is { } denied)
-                    throw denied;
-                throw new ModEntryException(modName, ex.Message);
-            }
+                ObjectInstance ns;
+                try
+                {
+                    ns = _engine.Modules.Import(specifier);
+                }
+                catch (ImportDeniedException)
+                {
+                    throw;
+                }
+                catch (JavaScriptException ex)
+                {
+                    if (FindImportDenied(ex) is { } denied)
+                        throw denied;
+                    throw new ModEntryException(modName, ex.Message);
+                }
+                catch (Exception ex) when (!CallbackScope.IsBudgetStop(ex))
+                {
+                    if (FindImportDenied(ex) is { } denied)
+                        throw denied;
+                    throw new ModEntryException(modName, ex.Message);
+                }
 
-            HarvestModuleExports(ns);
+                HarvestModuleExports(ns);
+            });
         }
         finally
         {
@@ -596,59 +695,97 @@ internal sealed class Sandbox : IDisposable
         if (options?.Data is { } data)
             dataArg = JsonElementToJsValue(data, binding);
 
-        return Dispatch(() =>
+        return Budgeted(() => HostStarted(() =>
         {
-            if (_internals.FireHandlers(registryKey, dataArg) is not ObjectInstance arrObj)
+            if (_internals.FireHandlers(registryKey, dataArg, hookName, options?.Phase) is not ObjectInstance fired
+                || SandboxInternals.Own(fired, "results") is not ObjectInstance arrObj
+                || SandboxInternals.Own(fired, "owners") is not ObjectInstance ownersObj)
                 return Array.Empty<JsonElement>();
             var length = (int)arrObj.Get("length").AsNumber();
             var results = new JsonElement[length];
             for (var i = 0; i < length; i++)
-                results[i] = JsValueToJsonElement(arrObj.Get(i.ToString()), binding);
+            {
+                var value = arrObj.Get(i.ToString());
+                if (value.IsPromise())
+                {
+                    var owner = ownersObj.Get(i.ToString());
+                    value = SettleHandlerPromise(value, hookName, options?.Phase, owner.IsString() ? owner.AsString() : null);
+                }
+                results[i] = JsValueToJsonElement(value, binding, CrossingSite.Hook(hookName), copyNamed: true);
+            }
             return results;
-        }, hookDef.Limits?.TimeoutMs);
+        }), hookDef.Limits?.TimeoutMs);
     }
 
     /// <summary>
-    /// Runs one hook or event dispatch under a fresh budget for the whole fire: the hook's own
-    /// <c>limits.timeout_ms</c> when <paramref name="budgetMs"/> carries one, the manifest's
-    /// otherwise. A handler that throws is swallowed inside the dispatch itself; what reaches
-    /// here is the dispatch failing as a whole, an execution limit or a host cancellation, which
-    /// surfaces as it does from <see cref="Execute"/>. The caller stack is restored either way,
-    /// since a stopped handler never pops its own frame.
+    /// The caller depth a fire the host started itself, outside any binding call, runs at.
+    /// Leaving a handler directly under it runs the jobs that handler queued while its frame is
+    /// still open, before the next handler starts, the way a browser runs a microtask checkpoint
+    /// after each listener of a native event, so each handler's continuations are credited to
+    /// its own mod. A fire started from script cannot run jobs mid-script; its handlers' jobs run
+    /// when the call that started it settles, credited to that call's mod.
     /// </summary>
-    private T Dispatch<T>(Func<T> dispatch, long? budgetMs = null)
-    {
-        if (_cancellation.IsCancellationRequested)
-            throw new ExecutionCancelledException();
+    private int? _hostFireDepth;
 
-        var depth = Caller.Depth;
-        using var budget = BeginCallBudget(budgetMs);
+    private T HostStarted<T>(Func<T> fire)
+    {
+        var previous = _hostFireDepth;
+        _hostFireDepth = CallbackScope.Innermost(_engine) is null ? Caller.Depth : null;
         try
         {
-            return dispatch();
-        }
-        catch (ExecutionCanceledException)
-        {
-            if (_cancellation.IsCancellationRequested && !budget.DeadlineExpired)
-                throw new ExecutionCancelledException();
-            throw new ExecutionLimitException("timeout_ms");
-        }
-        catch (TimeoutException)
-        {
-            throw new ExecutionLimitException("timeout_ms");
-        }
-        catch (MemoryLimitExceededException)
-        {
-            throw new ExecutionLimitException("memory_mb");
-        }
-        catch (RecursionDepthOverflowException)
-        {
-            throw new ExecutionLimitException("max_stack_depth");
+            return fire();
         }
         finally
         {
-            Caller.UnwindTo(depth);
+            _hostFireDepth = previous;
         }
+    }
+
+    private void SettleHostFireHandler(int depth)
+    {
+        if (_hostFireDepth is { } baseDepth && depth == baseDepth + 1)
+            _engine.Advanced.ProcessTasks();
+    }
+
+    /// <summary>
+    /// Queues the marker job ahead of another mod's handler in a fire a mod started. Jobs queued
+    /// ahead of it, the starting call's own, keep that call's credit; when the queue reaches the
+    /// marker it switches the draining frame to no mod, so the handler's jobs, and everything
+    /// else behind it, run as no mod rather than as the mod that started the fire.
+    /// </summary>
+    private void QueueAttributionMarker() => _internals.QueueJob(_attributionMarker!);
+
+    private JsValue? _attributionMarker;
+
+    /// <summary>
+    /// What a hook handler's promise settled to once the job queue has run. Scripts run
+    /// synchronously here, so a synchronous fire settles it as <see cref="Execute"/> settles a
+    /// promise result. A promise that rejected, or one still pending, reads as <c>undefined</c>
+    /// and is reported as a handler failure.
+    /// </summary>
+    private JsValue SettleHandlerPromise(JsValue promise, string hook, string? phase, string? owner, HookErrorKind kind = HookErrorKind.Hook)
+    {
+        var (state, settled) = Settle(promise);
+        if (state == PromiseState.Fulfilled)
+            return settled;
+        if (OnHookError is not null)
+        {
+            if (state == PromiseState.Rejected)
+            {
+                (string Name, string Message, string? Stack) described;
+                using (Caller.Enter(owner))
+                    described = HandlerFailures.Describe(settled);
+                ReportHandlerFailure(kind, hook, phase, owner, described.Name, described.Message, described.Stack);
+            }
+            else
+            {
+                var subject = kind == HookErrorKind.Event ? $"a subscriber to event \"{hook}\"" : $"a handler for hook \"{hook}\"";
+                ReportHandlerFailure(kind, hook, phase, owner, "AsyncHandlerError",
+                    $"{subject} returned a promise that is still pending once the job queue has run; the C# runtime runs scripts synchronously and cannot await it, so its result reads as undefined",
+                    null);
+            }
+        }
+        return JsValue.Undefined;
     }
 
     internal JsonElement[] Emit(string eventId, FireHookOptions? options = null) =>
@@ -662,27 +799,36 @@ internal sealed class Sandbox : IDisposable
     {
         RefuseInHostEvents("Emit");
         JsonElement[] args = options?.Data is { } data ? [data] : [];
-        return Dispatch(() => _bus.Emit(eventId, args));
+        return Budgeted(() => HostStarted(() => _bus.Emit(eventId, args)));
     }
 
     internal int CancelOwned(string? owner)
     {
         RefuseInHostEvents("CancelOwned");
-        return _bus.CancelOwned(owner);
+        return Budgeted(() => _bus.CancelOwned(owner));
     }
 
     internal JsonElement DeclareEvent(JsonElement entry)
     {
         RefuseInHostEvents("DeclareEvent");
-        return _bus.Declare(entry);
+        return Budgeted(() => _bus.Declare(entry));
     }
-
 
     private HostFunction CallerAware(CallerHostFunction function, string binding) =>
         args => function(new HostCallInfo(Caller.Current, binding), args);
 
     internal RawFragmentOp[] FireFragmentHook(
         string fragmentId, string lifecycle, Dictionary<string, object?>? bindings = null)
+    {
+        return Budgeted(() => CollectFragmentOps(fragmentId, lifecycle, bindings));
+    }
+
+    /// <summary>
+    /// Fires the fragment lifecycle handlers and reads back their ops. A handler that throws is
+    /// swallowed and reported inside the sandbox; an op this cannot read is dropped with the rest.
+    /// A budget stop is never swallowed here, so it reaches the host as a limit or a cancellation.
+    /// </summary>
+    private RawFragmentOp[] CollectFragmentOps(string fragmentId, string lifecycle, Dictionary<string, object?>? bindings)
     {
         try
         {
@@ -692,7 +838,7 @@ internal sealed class Sandbox : IDisposable
             if (bindings is not null)
                 dataArg = JsonElementToJsValue(JsonSerializer.SerializeToElement(bindings), $"hooks.fragment.{lifecycle}");
 
-            var result = _internals.FireFragmentHandlers(key, dataArg);
+            var result = _internals.FireFragmentHandlers(key, dataArg, fragmentId, lifecycle);
 
             if (result is not ObjectInstance arrObj)
                 return [];
@@ -724,7 +870,7 @@ internal sealed class Sandbox : IDisposable
 
             return [.. ops];
         }
-        catch
+        catch (Exception error) when (!CallbackScope.IsBudgetStop(error))
         {
             return [];
         }
@@ -736,8 +882,52 @@ internal sealed class Sandbox : IDisposable
         return value.IsUndefined() || value.IsNull() ? null : value.AsString();
     }
 
+    /// <summary>What a mod's load can be rolled back to, taken before its entry runs.</summary>
+    internal sealed record LoadMark(JsValue Registries, long Retained, double Bus);
+
+    internal LoadMark MarkLoad(string owner) =>
+        new(Budgeted(() => _internals.Checkpoint(owner)), Retained.Mark, Budgeted(() => _bus.Checkpoint(owner)));
+
+    /// <summary>Lets a load stand, forgetting the bus checkpoint taken for it.</summary>
+    internal void KeepLoad(LoadMark mark)
+    {
+        try
+        {
+            Budgeted(() => _bus.Release(mark.Bus));
+        }
+        catch (ExecutionCancelledException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Takes back everything <paramref name="owner"/> left in the sandbox since
+    /// <paramref name="mark"/>: hook and fragment handlers, export registrations, retained
+    /// callbacks, and the event subscriptions, declarations, and namespace claims it made, while an
+    /// earlier mod of the same name keeps what it held. Best effort: once the host has cancelled,
+    /// no script can run to take anything back, and nothing can reach what is left either.
+    /// </summary>
+    internal void RollbackLoad(LoadMark mark, string owner)
+    {
+        Retained.ReleaseOwnerSince(owner, mark.Retained);
+        try
+        {
+            Budgeted(() =>
+            {
+                _internals.Rollback(mark.Registries, owner);
+                _bus.Rollback(mark.Bus);
+            });
+        }
+        catch (ExecutionCancelledException)
+        {
+        }
+    }
+
     internal void SetExportOwner(string? owner) =>
-        _internals.SetExportOwner(owner ?? string.Empty);
+        Budgeted(() => _internals.SetExportOwner(owner ?? string.Empty));
+
+    /// <summary>The names registered in one mod's export namespace, in registration order.</summary>
+    internal List<string> ExportNames(string owner) => Budgeted(() => _internals.ExportNames(owner));
 
     /// <summary>The one mod whose namespace holds export <paramref name="name"/>, or null for none, several, or the host's.</summary>
     private string? SoleExportOwner(string name)
@@ -749,7 +939,7 @@ internal sealed class Sandbox : IDisposable
                 && owners.Get("0") is { } only && only.IsString() && only.AsString().Length > 0)
                 return only.AsString();
         }
-        catch
+        catch (Exception error) when (!CallbackScope.IsBudgetStop(error))
         {
         }
         return null;
@@ -761,67 +951,47 @@ internal sealed class Sandbox : IDisposable
         string? owner = null,
         long? timeoutOverrideMs = null)
     {
-        if (_cancellation.IsCancellationRequested)
-            throw new ExecutionCancelledException();
-
         var ownerValue = owner is null ? JsValue.Undefined : new JsString(owner);
-
-        bool registered;
-        try
+        return Budgeted(() =>
         {
-            registered = _internals.HasExport(name, ownerValue);
-        }
-        catch
-        {
-            registered = false;
-        }
+            if (!_internals.HasExport(name, ownerValue))
+                throw new InvokeException(name, $"export '{name}' not found");
 
-        if (!registered)
-            throw new InvokeException(name, $"export '{name}' not found");
-
-        using var caller = Caller.Enter(owner ?? SoleExportOwner(name));
-        JsValue argsValue = ArgumentsToJs(args, name);
-
-        using var budget = BeginCallBudget(timeoutOverrideMs);
-        var depth = Caller.Depth;
-        try
-        {
-            var outcome = _internals.InvokeExport(name, argsValue, ownerValue);
-            _engine.Advanced.ProcessTasks();
-            if (outcome.Get("failed").AsBoolean())
+            using var caller = Caller.Enter(owner ?? SoleExportOwner(name));
+            JsValue argsValue = ArgumentsToJs(args, name);
+            var depth = Caller.Depth;
+            try
             {
-                var errVal = outcome.Get("message");
-                throw new InvokeException(name, errVal.IsString() ? errVal.AsString() : errVal.ToString());
-            }
-            var value = outcome.Get("value");
-            if (value.IsPromise())
-            {
-                var (state, settled) = Settle(value);
-                if (state == PromiseState.Pending)
-                    throw new InvokeException(name, PendingPromise($"export '{name}'"));
-                if (state == PromiseState.Rejected)
+                var outcome = _internals.InvokeExport(name, argsValue, ownerValue);
+                _engine.Advanced.ProcessTasks();
+                if (outcome.Get("failed").AsBoolean())
                 {
-                    var (_, message) = CallbackScope.Describe(settled);
-                    throw new InvokeException(name, message);
+                    var errVal = outcome.Get("message");
+                    throw new InvokeException(name, errVal.IsString() ? errVal.AsString() : errVal.ToString())
+                    {
+                        Thrown = SandboxInternals.HasOwn(outcome, "error") ? HandlerFailures.Describe(outcome.Get("error")) : null,
+                    };
                 }
-                value = settled;
+                var value = outcome.Get("value");
+                if (value.IsPromise())
+                {
+                    var (state, settled) = Settle(value);
+                    if (state == PromiseState.Pending)
+                        throw new InvokeException(name, PendingPromise($"export '{name}'"));
+                    if (state == PromiseState.Rejected)
+                    {
+                        var (_, message) = CallbackScope.Describe(settled);
+                        throw new InvokeException(name, message) { Thrown = HandlerFailures.Describe(settled) };
+                    }
+                    value = settled;
+                }
+                return JsValueToJsonElement(value, name, CrossingSite.Export(name), copyNamed: true);
             }
-            return JsValueToJsonElement(value, name);
-        }
-        catch (ExecutionCanceledException)
-        {
-            if (budget.DeadlineExpired)
-                throw new ExecutionLimitException("timeout_ms");
-            throw new ExecutionCancelledException();
-        }
-        catch (TimeoutException)
-        {
-            throw new ExecutionLimitException("timeout_ms");
-        }
-        finally
-        {
-            Caller.UnwindTo(depth);
-        }
+            finally
+            {
+                Caller.UnwindTo(depth);
+            }
+        }, timeoutOverrideMs);
     }
 
     /// <summary>
@@ -841,7 +1011,7 @@ internal sealed class Sandbox : IDisposable
                 var result = _engine.Invoke(function, JsValue.Undefined, jsArgs);
                 if (CallbackScope.IsThenable(result))
                     throw new CallbackException(binding, "promise");
-                return JsValueToJsonElement(result, binding);
+                return JsValueToJsonElement(result, binding, CrossingSite.Callback(binding));
             }
             catch (JavaScriptException ex)
             {
@@ -864,6 +1034,7 @@ internal sealed class Sandbox : IDisposable
     public void Dispose()
     {
         Retained.ReleaseAll();
+        _hostCancellation.Dispose();
         _engine.Dispose();
         _constraintLifetime.Dispose();
     }
@@ -871,7 +1042,6 @@ internal sealed class Sandbox : IDisposable
     private void RemoveDangerousGlobals()
     {
         _engine.Execute("""
-            delete globalThis.eval;
             (function () {
                 var refuse = function () {
                     throw new TypeError("Function constructor is not permitted. Dynamic code generation is disabled in xript.");
@@ -883,17 +1053,33 @@ internal sealed class Sandbox : IDisposable
                     Object.getPrototypeOf(async function* () {}),
                 ];
                 for (var i = 0; i < prototypes.length; i++) {
-                    Object.defineProperty(prototypes[i], 'constructor', { value: refuse, writable: true, configurable: true });
+                    Object.defineProperty(prototypes[i], 'constructor', { __proto__: null, value: refuse, writable: true, configurable: true });
                 }
+                globalThis.Function = refuse;
+                globalThis.eval = function () {
+                    throw new TypeError("eval() is not permitted. Dynamic code generation is disabled in xript.");
+                };
+                delete globalThis.ShadowRealm;
+                delete globalThis.Generator;
             })();
-            if (typeof globalThis.Function !== 'undefined') {
-                Object.defineProperty(globalThis, 'Function', {
-                    get: function() { throw new TypeError("Function constructor is not permitted. Dynamic code generation is disabled in xript."); },
-                    configurable: false
-                });
-            }
             """);
+        _engine.Execute(QueueMicrotaskSource);
     }
+
+    /// <summary>
+    /// <c>queueMicrotask</c> with the standard semantics, on the engine's own job queue: the
+    /// callback runs as a promise reaction would, in order with promise jobs. A callback that
+    /// throws neither fails the code that queued it nor stops the microtasks after it.
+    /// </summary>
+    private const string QueueMicrotaskSource = """
+        (function (resolved, then, apply, defineProperty, TypeErrorCtor) {
+            var queueMicrotask = function queueMicrotask(callback) {
+                if (typeof callback !== "function") throw new TypeErrorCtor("queueMicrotask() needs a function to call.");
+                apply(then, resolved, [function () { try { callback(); } catch (e) {} }]);
+            };
+            defineProperty(globalThis, "queueMicrotask", { __proto__: null, value: queueMicrotask, writable: true, enumerable: false, configurable: true });
+        })(Promise.resolve(), Promise.prototype.then, Reflect.apply, Object.defineProperty, TypeError);
+        """;
 
     /// <summary>
     /// Installs <c>console</c>. Each method formats its arguments with
@@ -1151,14 +1337,14 @@ internal sealed class Sandbox : IDisposable
             }
 
             using var scope = new CallbackScope(
-                _engine, binding, JsonElementToJsValue, JsValueToJsonElement, positions, Retained);
+                _engine, binding, JsonElementToJsValue, (value, name) => JsValueToJsonElement(value, name, CrossingSite.Callback(name)), positions, Retained);
             JsonElement[] args;
             try
             {
                 var array = argsValue.AsObject();
                 args = new JsonElement[(int)array.Get("length").AsNumber()];
                 for (var i = 0; i < args.Length; i++)
-                    args[i] = _crossing.ToHost(array.Get(i.ToString()), binding, scope.Add, [i]);
+                    args[i] = _crossing.ToHost(array.Get(i.ToString()), binding, scope.Add, [i], CrossingSite.Argument(binding));
             }
             catch (ValueCrossingException failure)
             {
@@ -1171,9 +1357,11 @@ internal sealed class Sandbox : IDisposable
 
             try
             {
-                var result = hostFn(args);
+                JsonElement result;
+                using (_deadline.EnterHost())
+                    result = hostFn(args);
                 scope.Settle(null);
-                return Envelope(0, JsonElementToJsValue(result, binding));
+                return Envelope(0, _crossing.DecodeAnswer(result, binding));
             }
             catch (Exception ex)
             {
@@ -1236,7 +1424,7 @@ internal sealed class Sandbox : IDisposable
     }
 
     /// <summary>A script value crossing out to the host; <paramref name="binding"/> names the crossing in a failure.</summary>
-    private JsonElement JsValueToJsonElement(JsValue value, string binding)
+    private JsonElement JsValueToJsonElement(JsValue value, string binding, string? site = null, bool copyNamed = false)
     {
         if (value.IsUndefined())
             return UndefinedElement();
@@ -1260,7 +1448,7 @@ internal sealed class Sandbox : IDisposable
         if (value.IsString() && JsonText.IsWellFormed(value.AsString()))
             return JsonDocument.Parse(JsonSerializer.Serialize(value.AsString())).RootElement.Clone();
 
-        return _crossing.ToHost(value, binding);
+        return _crossing.ToHost(value, binding, site: site, copyNamed: copyNamed);
     }
 
     /// <summary>A host value crossing into the sandbox; <paramref name="binding"/> names the crossing in a failure.</summary>
@@ -1279,11 +1467,83 @@ internal sealed class Sandbox : IDisposable
     /// </summary>
     private (PromiseState State, JsValue Value) Settle(JsValue promise)
     {
-        var box = new JsObject(_engine);
-        _engine.Call(_promiseObserver, JsValue.Undefined, [promise, box]);
+        var box = _engine.Call(_promiseObserver, JsValue.Undefined, [promise]).AsObject();
         _engine.Advanced.ProcessTasks();
-        var state = box.Get("state");
-        return (state.IsNumber() ? (PromiseState)(int)state.AsNumber() : PromiseState.Pending, box.Get("value"));
+        var state = SandboxInternals.Own(box, "state");
+        return (state.IsNumber() ? (PromiseState)(int)state.AsNumber() : PromiseState.Pending, SandboxInternals.Own(box, "value"));
+    }
+
+    /// <summary>The sandbox-side reporter's host half: <c>(kind, id, phase, owner, name, message, stack)</c>.</summary>
+    private JsValue ReportHandlerError(JsValue thisValue, JsValue[] args)
+    {
+        JsValue Arg(int i) => i < args.Length ? args[i] : JsValue.Undefined;
+        var kind = HandlerFailures.Text(Arg(0)) switch
+        {
+            "event" => HookErrorKind.Event,
+            "fragment" => HookErrorKind.Fragment,
+            _ => HookErrorKind.Hook,
+        };
+        HandlerFailures.Deliver(OnHookError, new HookError(
+            kind,
+            HandlerFailures.Text(Arg(1)) ?? "",
+            HandlerFailures.Text(Arg(2)),
+            HandlerFailures.Text(Arg(3)),
+            HandlerFailures.Text(Arg(4)) ?? "Error",
+            HandlerFailures.Text(Arg(5)) ?? "",
+            HandlerFailures.Text(Arg(6))));
+        return JsValue.Undefined;
+    }
+
+    /// <summary>Reports a hook handler or fill failure read on the host side, such as a settled promise's rejection.</summary>
+    internal void ReportHookFailure(string hook, string? phase, string? mod, string name, string message, string? stack) =>
+        ReportHandlerFailure(HookErrorKind.Hook, hook, phase, mod, name, message, stack);
+
+    private void ReportHandlerFailure(HookErrorKind kind, string id, string? phase, string? mod, string name, string message, string? stack) =>
+        HandlerFailures.Deliver(OnHookError, new HookError(kind, id, phase, mod, name, message, stack));
+
+    private void TrackRejection(object? sender, PromiseRejectionTrackerEventArgs args)
+    {
+        if (args.Operation == Jint.Native.Promise.PromiseRejectionOperation.Reject)
+        {
+            _unhandled.Add((args.Promise, args.Value ?? JsValue.Undefined, Caller.Current));
+            return;
+        }
+        var at = _unhandled.FindIndex(entry => ReferenceEquals(entry.Promise, args.Promise));
+        if (at >= 0) _unhandled.RemoveAt(at);
+    }
+
+    /// <summary>
+    /// Runs the queued jobs, so a rejection handled by one of them is dropped, then reports every
+    /// rejection still unhandled, in the order they rejected. Runs as the outermost call ends.
+    /// </summary>
+    private void ReportUnhandledRejections()
+    {
+        if (_onUnhandledRejection is null || _unhandled.Count == 0) return;
+        try
+        {
+            _engine.Advanced.ProcessTasks();
+        }
+        catch
+        {
+        }
+        var pending = _unhandled.ToArray();
+        _unhandled.Clear();
+        foreach (var (_, reason, mod) in pending)
+        {
+            (string Name, string Message, string? Stack) described;
+            using (Caller.Enter(mod))
+            {
+                try
+                {
+                    described = HandlerFailures.Describe(reason);
+                }
+                catch
+                {
+                    described = ("Error", "", null);
+                }
+            }
+            HandlerFailures.Deliver(_onUnhandledRejection, new UnhandledRejection(mod, described.Name, described.Message, described.Stack));
+        }
     }
 
     private static string PendingPromise(string surface) =>

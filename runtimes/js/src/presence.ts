@@ -153,7 +153,7 @@ export function presenceProbeSource(paths: readonly string[]): string {
 	var has = function has(path) { return typeof path === "string" && known[path] === true; };
 	var ns = globalThis.xript;
 	if (ns === null || typeof ns !== "object") { ns = {}; globalThis.xript = ns; }
-	Object.defineProperty(ns, "has", { value: has, enumerable: true, writable: false, configurable: false });
+	Object.defineProperty(ns, "has", { __proto__: null, value: has, enumerable: true, writable: false, configurable: false });
 })(${JSON.stringify(paths)});`;
 }
 
@@ -165,6 +165,7 @@ export function presenceProbeSource(paths: readonly string[]): string {
  */
 export const DEFINE_ACCESSOR_SOURCE = `(function (target, key, get, set, name) {
 	Object.defineProperty(target, key, {
+		__proto__: null,
 		get: function () { return get(); },
 		set: set ? function (value) { set(value); } : function () { throw new TypeError(name + " is read-only: the host declares no setter"); },
 		enumerable: true,

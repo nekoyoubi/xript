@@ -38,7 +38,6 @@ internal sealed partial class Crossing
     private readonly ObjectInstance _objectProto;
     private readonly ObjectInstance _arrayProto;
     private readonly ObjectInstance _bigintProto;
-    private readonly JsValue _toStringTag;
     private readonly JsValue _numberValue;
     private readonly JsValue _stringValue;
     private readonly JsValue _booleanValue;
@@ -61,13 +60,13 @@ internal sealed partial class Crossing
              Number.prototype.valueOf, String.prototype.valueOf, Boolean.prototype.valueOf, BigInt.prototype.valueOf,
              Object.getOwnPropertyDescriptor(Symbol.prototype, 'description').get, Symbol, BigInt,
              function (v) { return typeof v === 'function'; }, Array.isArray,
-             (function (E) { return function (v) { return v instanceof E; }; })(Error)]
+             (function (E) { return function (v) { return v instanceof E; }; })(Error),
+             Object.getPrototypeOf(function () {})]
             """).AsObject();
         JsValue At(int index) => intrinsics.Get(index.ToString(CultureInfo.InvariantCulture));
         _objectProto = At(0).AsObject();
         _arrayProto = At(1).AsObject();
         _bigintProto = At(2).AsObject();
-        _toStringTag = At(3);
         _numberValue = At(4);
         _stringValue = At(5);
         _booleanValue = At(6);
@@ -78,6 +77,132 @@ internal sealed partial class Crossing
         _isFunction = At(11);
         _isArray = At(12);
         _isError = At(13);
+        _functionProto = At(14).AsObject();
+        _lostType = engine.Evaluate(LostTypeSource);
+        _functionText = engine.Evaluate(FunctionTextSource);
+    }
+
+    private readonly ObjectInstance _functionProto;
+    private readonly JsValue _functionText;
+
+    /// <summary>
+    /// <c>String(fn)</c> for a script function, except that a conversion found on <c>Object.prototype</c>
+    /// or the function prototype, which every script shares, is passed over for the function's source text.
+    /// </summary>
+    private const string FunctionTextSource = """
+        (function () {
+            var text = String;
+            var apply = Reflect.apply;
+            var describe = Object.getOwnPropertyDescriptor;
+            var protoOf = Object.getPrototypeOf;
+            var reflectGet = Reflect.get;
+            var objectProto = Object.prototype;
+            var functionProto = protoOf(function () {});
+            var sourceText = functionProto.toString;
+            var toPrimitiveKey = Symbol.toPrimitive;
+            function unshared(fn, key) {
+                for (var target = fn; target !== null && target !== functionProto && target !== objectProto; target = protoOf(target)) {
+                    if (describe(target, key) !== undefined) return reflectGet(target, key, fn);
+                }
+                return undefined;
+            }
+            return function (fn) {
+                var convert = unshared(fn, toPrimitiveKey);
+                if (typeof convert === 'function') return text(apply(convert, fn, ['string']));
+                convert = unshared(fn, 'toString');
+                return text(apply(typeof convert === 'function' ? convert : sourceText, fn, []));
+            };
+        })()
+        """;
+
+    private bool IsSharedProto(ObjectInstance target) =>
+        ReferenceEquals(target, _objectProto) || ReferenceEquals(target, _arrayProto) || ReferenceEquals(target, _functionProto);
+
+    private bool SharedHolds(string key) =>
+        _objectProto.GetOwnProperty(key) != PropertyDescriptor.Undefined
+        || _arrayProto.GetOwnProperty(key) != PropertyDescriptor.Undefined
+        || (key != "name" && _functionProto.GetOwnProperty(key) != PropertyDescriptor.Undefined);
+
+    /// <summary>
+    /// <paramref name="value"/>'s <paramref name="key"/>, except that one found on <c>Object.prototype</c>,
+    /// <c>Array.prototype</c>, or the function prototype, which every script shares, reads as
+    /// <c>undefined</c>: what is there may be another mod's.
+    /// </summary>
+    private JsValue Unshared(JsValue value, string key)
+    {
+        var start = value as ObjectInstance ?? (value.Type == Types.BigInt ? _bigintProto : null);
+        if (start is null) return JsValue.Undefined;
+        if (!SharedHolds(key)) return start.Get(key, value);
+        for (var target = start; target is not null && !IsSharedProto(target); target = target.Prototype)
+        {
+            if (target.GetOwnProperty(key) != PropertyDescriptor.Undefined) return target.Get(key, value);
+        }
+        return JsValue.Undefined;
+    }
+
+    /// <summary>Where crossing notices go; none are raised without it.</summary>
+    internal CrossingNotices? Notices { get; set; }
+
+    private readonly JsValue _lostType;
+
+    /// <summary>
+    /// <c>lostType(value, proto)</c> names a built-in whose contents live in internal slots rather than in
+    /// own enumerable properties, so it crosses to the host as a plain object of whatever own
+    /// properties it has. Anything else, a class instance included, answers <c>null</c>. Every check is
+    /// a native brand check that runs no script code. The JavaScript and Rust runtimes evaluate the
+    /// same text.
+    /// </summary>
+    private const string LostTypeSource = """
+        (function () {
+            var apply = Reflect.apply;
+            var describe = Object.getOwnPropertyDescriptor;
+            function getter(proto, key) {
+                var descriptor = describe(proto, key);
+                return descriptor === undefined ? undefined : descriptor.get;
+            }
+            var brands = [];
+            function brand(name, check) {
+                if (typeof check === 'function') brands[brands.length] = [name, check];
+            }
+            brand('Map', Map.prototype.has);
+            brand('Set', Set.prototype.has);
+            brand('WeakMap', WeakMap.prototype.has);
+            brand('WeakSet', WeakSet.prototype.has);
+            if (typeof WeakRef === 'function') brand('WeakRef', WeakRef.prototype.deref);
+            brand('ArrayBuffer', getter(ArrayBuffer.prototype, 'byteLength'));
+            if (typeof SharedArrayBuffer === 'function') brand('SharedArrayBuffer', getter(SharedArrayBuffer.prototype, 'byteLength'));
+            brand('DataView', getter(DataView.prototype, 'byteLength'));
+            brand('RegExp', getter(RegExp.prototype, 'source'));
+            var typedName = getter(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag);
+            var PromiseProto = Promise.prototype;
+            return function (value, proto) {
+                if (proto === PromiseProto) return 'Promise';
+                var name = apply(typedName, value, []);
+                if (typeof name === 'string') return name;
+                for (var i = 0; i < brands.length; i++) {
+                    try {
+                        apply(brands[i][1], value, []);
+                        return brands[i][0];
+                    } catch (error) {}
+                }
+                return null;
+            };
+        })()
+        """;
+
+    /// <summary>The built-in <paramref name="obj"/> is, when it crosses as a plain object of its own properties.</summary>
+    private string? LostType(ObjectInstance obj)
+    {
+        if (IsPlain(obj)) return null;
+        try
+        {
+            var name = _engine.Call(_lostType, JsValue.Undefined, [obj, obj.Prototype ?? JsValue.Null]);
+            return name.IsString() ? name.AsString() : null;
+        }
+        catch (JavaScriptException)
+        {
+            return null;
+        }
     }
 
     private enum Slot { Top, Array, Object }
@@ -91,7 +216,11 @@ internal sealed partial class Crossing
         internal List<(JsValue Key, string Name)>? Keys { get; init; }
         internal int Index { get; set; }
         internal bool Wrote { get; set; }
+        /// <summary>The names written so far, kept only on a top-level object that copies <c>name</c>, <c>message</c>, and <c>stack</c>.</summary>
+        internal HashSet<string>? Emitted { get; init; }
     }
+
+    private static readonly string[] CopiedNames = ["name", "message", "stack"];
 
     /// <summary>
     /// A script value as the host receives it. <paramref name="callbacks"/> is given exactly for a
@@ -103,17 +232,28 @@ internal sealed partial class Crossing
         JsValue value,
         string binding,
         Func<JsValue, IReadOnlyList<object>, string>? callbacks = null,
-        IReadOnlyList<object>? rootPath = null)
+        IReadOnlyList<object>? rootPath = null,
+        string? site = null,
+        bool copyNamed = false)
     {
-        var text = Encode(value, binding, callbacks, rootPath);
+        var text = Encode(value, binding, callbacks, rootPath, site, copyNamed);
         return JsonDocument.Parse(text, JsonText.DeepDocument).RootElement.Clone();
     }
 
+    /// <summary>
+    /// The JSON text <paramref name="root"/> crosses as. A built-in in it that crosses as a plain
+    /// object is reported at <paramref name="site"/>, when one is given. With
+    /// <paramref name="copyNamed"/>, a top-level object that lacks <c>name</c>, <c>message</c>, or
+    /// <c>stack</c> as its own enumerable properties gains each one it holds, as a script's result
+    /// does, so an <c>Error</c> result reaches the host with all three.
+    /// </summary>
     internal string Encode(
         JsValue root,
         string binding,
         Func<JsValue, IReadOnlyList<object>, string>? callbacks = null,
-        IReadOnlyList<object>? rootPath = null)
+        IReadOnlyList<object>? rootPath = null,
+        string? site = null,
+        bool copyNamed = false)
     {
         var output = new StringBuilder();
         var stack = new List<OutFrame>();
@@ -133,7 +273,13 @@ internal sealed partial class Crossing
             var obj = container!;
             if (stack.Count >= XriptValue.MaxDepth)
                 throw new ValueCrossingException(binding, $"a value nested deeper than {XriptValue.MaxDepth} levels cannot cross to the host");
-            if (IsArray(obj))
+            var isArray = IsArray(obj);
+            if (!isArray && site is not null && Notices is { } notices && LostType(obj) is { } lost)
+            {
+                notices.Lost(lost, site);
+                site = null;
+            }
+            if (isArray)
             {
                 stack.Add(new OutFrame
                 {
@@ -152,6 +298,7 @@ internal sealed partial class Crossing
                     IsArray = false,
                     HasPathKey = hasPathKey,
                     Keys = EnumerableKeys(obj),
+                    Emitted = copyNamed && stack.Count == 0 && root is ObjectInstance ? new HashSet<string>(StringComparer.Ordinal) : null,
                 });
                 output.Append('{');
             }
@@ -166,6 +313,8 @@ internal sealed partial class Crossing
             var frame = stack[^1];
             if (frame.IsArray ? frame.Index >= frame.Length : frame.Index >= frame.Keys!.Count)
             {
+                if (frame.Emitted is { } emitted)
+                    AppendNamed(output, (ObjectInstance)root, emitted, frame.Wrote, binding);
                 output.Append(frame.IsArray ? ']' : '}');
                 stack.RemoveAt(stack.Count - 1);
                 open.Remove(frame.Container);
@@ -191,6 +340,7 @@ internal sealed partial class Crossing
                 {
                     if (frame.Wrote) output.Append(',');
                     frame.Wrote = true;
+                    frame.Emitted?.Add(name);
                     JsonText.Quote(output, JsonText.ToWellFormed(name));
                     output.Append(':');
                 }, true);
@@ -199,6 +349,39 @@ internal sealed partial class Crossing
         }
 
         return output.ToString();
+    }
+
+    /// <summary>
+    /// Writes <c>name</c>, <c>message</c>, and <c>stack</c> from <paramref name="source"/> onto the
+    /// top-level object being closed, each one it lacks, read as <c>JSON.stringify</c> would read a
+    /// property. One whose read or crossing throws is left out; an execution limit still ends the
+    /// crossing.
+    /// </summary>
+    private void AppendNamed(StringBuilder output, ObjectInstance source, HashSet<string> emitted, bool wrote, string binding)
+    {
+        foreach (var name in CopiedNames)
+        {
+            if (emitted.Contains(name)) continue;
+            string text;
+            try
+            {
+                var value = Unshared(source, name);
+                if (value.IsUndefined() || value.Type == Types.Symbol || (value is ObjectInstance obj && IsCallable(obj))) continue;
+                text = Encode(value, binding);
+            }
+            catch (JavaScriptException)
+            {
+                continue;
+            }
+            catch (ValueCrossingException)
+            {
+                continue;
+            }
+            if (wrote) output.Append(',');
+            wrote = true;
+            JsonText.Quote(output, name);
+            output.Append(':').Append(text);
+        }
     }
 
     /// <summary>
@@ -272,7 +455,7 @@ internal sealed partial class Crossing
 
     private JsValue Prepare(JsValue value, string key)
     {
-        var toJson = value is ObjectInstance obj ? obj.Get("toJSON") : _bigintProto.Get("toJSON");
+        var toJson = Unshared(value, "toJSON");
         if (toJson is ObjectInstance candidate && IsCallable(candidate))
         {
             try
@@ -291,23 +474,11 @@ internal sealed partial class Crossing
     {
         if (IsPlain(obj) || IsCallable(obj))
             return obj;
-        string tag;
-        try
-        {
-            tag = TypeConverter.ToString(_engine.Call(_toStringTag, obj, []));
-        }
-        catch (JavaScriptException)
-        {
-            return obj;
-        }
-        return tag switch
-        {
-            "[object Number]" when Holds(_numberValue, obj, out _) => TypeConverter.ToNumber(obj),
-            "[object String]" when Holds(_stringValue, obj, out _) => TypeConverter.ToString(obj),
-            "[object Boolean]" when Holds(_booleanValue, obj, out var boolean) => boolean,
-            "[object BigInt]" when Holds(_bigintValue, obj, out var bigint) => bigint,
-            _ => obj,
-        };
+        if (Holds(_numberValue, obj, out var number)) return number;
+        if (Holds(_stringValue, obj, out var text)) return text;
+        if (Holds(_booleanValue, obj, out var boolean)) return boolean;
+        if (Holds(_bigintValue, obj, out var bigint)) return bigint;
+        return obj;
     }
 
     private bool IsPlain(ObjectInstance obj)
@@ -413,6 +584,26 @@ internal sealed partial class Crossing
         internal JsValue? Tag { get; set; }
         internal JsValue? Callback { get; set; }
         internal Dictionary<string, JsValue>? Payload { get; set; }
+    }
+
+    private string? _answerSite;
+
+    /// <summary>
+    /// <paramref name="binding"/>'s answer as the sandbox receives it. A callback marker in it that
+    /// names no live function arrives as <c>undefined</c> and is reported once per binding.
+    /// </summary>
+    internal JsValue DecodeAnswer(JsonElement element, string binding)
+    {
+        var outer = _answerSite;
+        _answerSite = CrossingSite.Answer(binding);
+        try
+        {
+            return Decode(element, binding);
+        }
+        finally
+        {
+            _answerSite = outer;
+        }
     }
 
     /// <summary>A host value as the sandbox receives it.</summary>
@@ -521,7 +712,12 @@ internal sealed partial class Crossing
         var count = obj.GetOwnPropertyKeys(Types.String).Count;
 
         if (frame.Callback is { } token && count == 1 && token.IsString())
-            return _retained.Resolve(token.AsString()) ?? CallbackScope.Revive(token.AsString(), _engine) ?? obj;
+        {
+            var revived = _retained.Resolve(token.AsString()) ?? CallbackScope.Revive(token.AsString(), _engine);
+            if (revived is null) return obj;
+            if (revived.IsUndefined() && _answerSite is not null) Notices?.UndeliveredFunction(_answerSite);
+            return revived;
+        }
 
         if (!_fidelity || frame.Tag is not { } tagValue || !tagValue.IsString()) return obj;
         var payload = frame.Payload;

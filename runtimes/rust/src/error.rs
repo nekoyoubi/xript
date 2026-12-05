@@ -40,6 +40,12 @@ pub enum XriptError {
     })]
     Timeout { still_running: bool },
 
+    /// A compiled script was refused before any of it reached the engine: it
+    /// is not one, it was written by another build, it was compiled for the
+    /// other execute call, or it was damaged after it was compiled.
+    #[error("{message}")]
+    CompiledScript { message: String },
+
     /// The runtime thread failed to build. Every command sent to a handle whose
     /// construction failed reports this rather than hanging.
     #[error("the runtime failed to initialize: {message}")]

@@ -1,5 +1,6 @@
 import type { QuickJSContext, QuickJSHandle } from "quickjs-emscripten-core";
 import { cStringSafe, CrossingRefusal, InboundTape, MAX_CROSSING_DEPTH, parseIntoSandbox, TOO_DEEP_MESSAGE } from "./crossing.js";
+import { inboundLoss, type InboundLoss } from "./crossing-notices.js";
 import { BindingError } from "./errors.js";
 import { retainedResolverFor, scopedResolverFor } from "./retained-handles.js";
 
@@ -31,9 +32,11 @@ function promiseRefusal(bindingName: string): BindingError {
  * BigInt, a symbol, or a string holding NUL, crosses as one tape built inside the sandbox (see
  * `crossingSource`). A cyclic value crosses with its cycles intact. A callback proxy whose
  * binding call is still running arrives as the script's own function; one whose call has ended,
- * one from another runtime, and any other host function arrive as `undefined`.
+ * one from another runtime, and any other host function arrive as `undefined`. `onLoss`
+ * receives each such function, and each object that arrives as a plain object less than it was
+ * (see `inboundLoss`).
  */
-export function marshalToQuickJS(context: QuickJSContext, value: unknown, bindingName = "host function"): QuickJSHandle {
+export function marshalToQuickJS(context: QuickJSContext, value: unknown, bindingName = "host function", onLoss?: LossRecorder): QuickJSHandle {
 	if (value === undefined) return context.undefined;
 	if (value === null) return context.null;
 	if (typeof value === "boolean") return value ? context.true : context.false;
@@ -42,7 +45,12 @@ export function marshalToQuickJS(context: QuickJSContext, value: unknown, bindin
 
 	const retained = retainedResolverFor(value);
 	if (retained) return retained(context);
-	if (typeof value === "function") return scopedFunction(context, value) ?? context.undefined;
+	if (typeof value === "function") {
+		const original = scopedFunction(context, value);
+		if (original) return original;
+		onLoss?.({ kind: "function" });
+		return context.undefined;
+	}
 	if (isThenable(value)) throw promiseRefusal(bindingName);
 	if ((typeof value === "object" || typeof value === "string") && isJsonExact(value, new Set(), 0)) {
 		return parseIntoSandbox(context, value);
@@ -50,13 +58,16 @@ export function marshalToQuickJS(context: QuickJSContext, value: unknown, bindin
 
 	const tape = new InboundTape();
 	try {
-		spell(context, tape, value, bindingName, [], true);
+		spell(context, tape, value, bindingName, [], true, onLoss);
 	} catch (error) {
 		tape.discard(context);
 		throw error;
 	}
 	return tape.build(context);
 }
+
+/** Receives each loss a host value suffers crossing into the sandbox, in the order they are met. */
+export type LossRecorder = (loss: InboundLoss) => void;
 
 function scopedFunction(context: QuickJSContext, value: unknown): QuickJSHandle | undefined {
 	return scopedResolverFor(value)?.(context);
@@ -122,7 +133,7 @@ function isJsonExact(value: unknown, ancestors: Set<object>, depth: number): boo
 	}
 }
 
-function spell(context: QuickJSContext, tape: InboundTape, value: unknown, bindingName: string, ancestors: object[], top = false): void {
+function spell(context: QuickJSContext, tape: InboundTape, value: unknown, bindingName: string, ancestors: object[], top = false, onLoss?: LossRecorder): void {
 	if (value === null) return tape.null();
 	switch (typeof value) {
 		case "boolean":
@@ -141,21 +152,27 @@ function spell(context: QuickJSContext, tape: InboundTape, value: unknown, bindi
 			if (retained) return tape.leaf(retained(context));
 			if (typeof value === "function") {
 				const original = scopedFunction(context, value);
-				return original ? tape.leaf(original) : tape.undefined();
+				if (original) return tape.leaf(original);
+				onLoss?.({ kind: "function" });
+				return tape.undefined();
 			}
 			if (isThenable(value)) throw promiseRefusal(bindingName);
 			const at = ancestors.lastIndexOf(value);
 			if (at !== -1) return tape.cycle(ancestors.length - at);
 			if (ancestors.length >= MAX_CROSSING_DEPTH) throw new CrossingRefusal(TOO_DEEP_MESSAGE);
 			const array = Array.isArray(value);
+			if (onLoss) {
+				const loss = inboundLoss(value);
+				if (loss) onLoss(loss);
+			}
 			ancestors.push(value);
 			tape.open(array);
 			if (array) {
-				for (let i = 0; i < value.length; i++) spell(context, tape, value[i], bindingName, ancestors);
+				for (let i = 0; i < value.length; i++) spell(context, tape, value[i], bindingName, ancestors, false, onLoss);
 			} else {
 				for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
 					tape.text(key);
-					spell(context, tape, item, bindingName, ancestors);
+					spell(context, tape, item, bindingName, ancestors, false, onLoss);
 				}
 			}
 			ancestors.pop();

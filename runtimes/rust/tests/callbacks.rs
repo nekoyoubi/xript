@@ -720,7 +720,7 @@ fn an_async_binding_refuses_to_start_inside_a_retained_callback() {
 }
 
 #[test]
-fn a_callback_marker_that_does_not_resolve_reaches_script_as_undefined() {
+fn a_marker_naming_no_callback_this_runtime_issued_stays_plain_data() {
     let host = retaining(RuntimeMode::Sync);
     let other = retaining(RuntimeMode::Sync);
     other.runtime.execute("keep(function () {})").unwrap();
@@ -732,8 +732,12 @@ fn a_callback_marker_that_does_not_resolve_reaches_script_as_undefined() {
         foreign,
     ] {
         *host.given.lock().unwrap() = json!({ "nested": [marker.clone()] });
-        let value = host.runtime.execute("(function () { var v = give(); return typeof v.nested[0]; })()").unwrap().value;
-        assert_eq!(value, json!("undefined"), "{marker}");
+        let value = host
+            .runtime
+            .execute("(function () { var v = give().nested[0]; return typeof v + ':' + typeof v['$xriptCallback']; })()")
+            .unwrap()
+            .value;
+        assert_eq!(value, json!("object:string"), "{marker}");
     }
 
     let numeric = json!({ "$xriptCallback": 0 });
@@ -815,4 +819,58 @@ fn a_retained_callback_is_released_when_its_runtime_drops() {
     drop(host);
     assert_eq!(retained.call(&[]).unwrap_err().reason(), "released");
     assert!(retained.is_released());
+}
+
+#[test]
+fn another_runtimes_callback_does_not_refuse_an_async_binding() {
+    for mode in [RuntimeMode::Sync, RuntimeMode::Async] {
+        let mut other_bindings = HostBindings::new();
+        other_bindings.add_async_function("other", |_args| async { Ok(json!("settled")) });
+        let other = Arc::new(
+            create_runtime_from_value(
+                async_manifest(),
+                RuntimeOptions { host_bindings: other_bindings, mode, ..Default::default() },
+            )
+            .unwrap(),
+        );
+        let kept: Arc<Mutex<Option<RetainedCallback>>> = Arc::new(Mutex::new(None));
+        let mut bindings = HostBindings::new();
+        bindings.add_function("take", |args| {
+            let callback = args.first().and_then(Callback::from_value).ok_or("no callback")?;
+            Ok(callback.call(&[])?)
+        });
+        let keep_in = kept.clone();
+        bindings.add_function("keep", move |args| {
+            let callback = args.first().and_then(Callback::from_value).ok_or("no callback")?;
+            *keep_in.lock().unwrap() = Some(callback.retain().map_err(|e| e.to_string())?);
+            Ok(Value::Null)
+        });
+        let in_other = other.clone();
+        bindings.add_function("inOther", move |_args| {
+            let result = in_other
+                .execute("(async () => { try { return await other(); } catch (e) { return e.message; } })()")
+                .map_err(|e| e.to_string())?;
+            Ok(result.value)
+        });
+        let runtime = create_runtime_from_value(
+            json!({
+                "xript": "0.10",
+                "name": "first",
+                "bindings": {
+                    "take": { "description": "Calls the callback it is given." },
+                    "keep": {
+                        "description": "Retains the callback it is given.",
+                        "params": [{ "name": "fn", "type": "function", "retain": true }]
+                    },
+                    "inOther": { "description": "Runs a script in the other runtime." }
+                }
+            }),
+            RuntimeOptions { host_bindings: bindings, mode, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(runtime.execute("take(() => inOther())").unwrap().value, json!("settled"), "{mode:?}");
+        runtime.execute("keep(() => inOther())").unwrap();
+        let retained = kept.lock().unwrap().clone().unwrap();
+        assert_eq!(retained.call(&[]).unwrap(), json!("settled"), "{mode:?}");
+    }
 }

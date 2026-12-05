@@ -54,7 +54,7 @@ const KIT_SOURCE: &str = r#"(function () {
         };
     }
     function own(target, key, value) {
-        defineProperty(target, key, { value: value, writable: true, enumerable: true, configurable: true });
+        defineProperty(target, key, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
     }
     class BindingError extends ErrorCtor {
         constructor(binding, message) {
@@ -84,11 +84,11 @@ const KIT_SOURCE: &str = r#"(function () {
             for (var s = 0; s < seen.length; s++) {
                 if (seen[s] === o) return;
             }
-            defineProperty(seen, seen.length, { value: o, writable: true, enumerable: true, configurable: true });
+            defineProperty(seen, seen.length, { __proto__: null, value: o, writable: true, enumerable: true, configurable: true });
             var keys = ownNames(o);
             for (var i = 0; i < keys.length; i++) {
                 var d = ownDescriptor(o, keys[i]);
-                if (d && 'value' in d) freeze(d.value);
+                if (d && ownDescriptor(d, 'value') !== undefined) freeze(d.value);
             }
             freezeObject(o);
         }
@@ -97,19 +97,66 @@ const KIT_SOURCE: &str = r#"(function () {
     function units(s) {
         var out = [];
         for (var i = 0; i < s.length; i++) {
-            defineProperty(out, i, { value: reflectApply(charCodeAt, s, [i]), writable: true, enumerable: true, configurable: true });
+            defineProperty(out, i, { __proto__: null, value: reflectApply(charCodeAt, s, [i]), writable: true, enumerable: true, configurable: true });
         }
         return out;
     }
-    function toJSONOf(v) {
-        return v.toJSON;
+    var protoOf = Object.getPrototypeOf;
+    var reflectGet = Reflect.get;
+    var sharedProtos = [Object.prototype, Array.prototype, protoOf(function () {})];
+    function unshared(v, key) {
+        var target = typeof v === 'object' || typeof v === 'function' ? v : protoOf(v);
+        for (; target !== null; target = protoOf(target)) {
+            if (target === sharedProtos[0] || target === sharedProtos[1] || target === sharedProtos[2]) return undefined;
+            if (ownDescriptor(target, key) !== undefined) return reflectGet(target, key, v);
+        }
+        return undefined;
     }
+    function toJSONOf(v) {
+        return unshared(v, 'toJSON');
+    }
+    var lostType = (function () {
+        var apply = Reflect.apply;
+        var describe = Object.getOwnPropertyDescriptor;
+        function getter(proto, key) {
+            var descriptor = describe(proto, key);
+            return descriptor === undefined ? undefined : descriptor.get;
+        }
+        var brands = [];
+        function brand(name, check) {
+            if (typeof check === 'function') brands[brands.length] = [name, check];
+        }
+        brand('Map', Map.prototype.has);
+        brand('Set', Set.prototype.has);
+        brand('WeakMap', WeakMap.prototype.has);
+        brand('WeakSet', WeakSet.prototype.has);
+        if (typeof WeakRef === 'function') brand('WeakRef', WeakRef.prototype.deref);
+        brand('ArrayBuffer', getter(ArrayBuffer.prototype, 'byteLength'));
+        if (typeof SharedArrayBuffer === 'function') brand('SharedArrayBuffer', getter(SharedArrayBuffer.prototype, 'byteLength'));
+        brand('DataView', getter(DataView.prototype, 'byteLength'));
+        brand('RegExp', getter(RegExp.prototype, 'source'));
+        var typedName = getter(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag);
+        var PromiseProto = Promise.prototype;
+        return function (value, proto) {
+            if (proto === PromiseProto) return 'Promise';
+            var name = apply(typedName, value, []);
+            if (typeof name === 'string') return name;
+            for (var i = 0; i < brands.length; i++) {
+                try {
+                    apply(brands[i][1], value, []);
+                    return brands[i][0];
+                } catch (error) {}
+            }
+            return null;
+        };
+    })();
     return [
         bridge, thrower, deepFreeze, units, toJSONOf,
         Number.prototype.valueOf, String.prototype.valueOf, Boolean.prototype.valueOf, BigInt.prototype.valueOf,
         BigInt.prototype.toString, BigInt, Symbol,
         new Number(0), new String(''), new Boolean(false), Object(BigInt(0)),
-        Array.isArray, makeError, BindingError, CapabilityDeniedError
+        Array.isArray, makeError, BindingError, CapabilityDeniedError,
+        lostType, Object.prototype, Array.prototype, sharedProtos[2], unshared
     ];
 })"#;
 
@@ -160,6 +207,11 @@ pub(crate) struct Kit<'js> {
     make_error: Function<'js>,
     binding_error_class: Function<'js>,
     capability_error_class: Function<'js>,
+    lost_type: Function<'js>,
+    object_proto: Object<'js>,
+    array_proto: Object<'js>,
+    function_proto: Object<'js>,
+    unshared: Function<'js>,
     to_json_key: rquickjs::Atom<'js>,
     fidelity: bool,
 }
@@ -172,7 +224,7 @@ impl<'js> Kit<'js> {
     /// Compiles the runtime's kit. Runs once, at construction, before any mod
     /// code can replace the built-ins it captures.
     pub(crate) fn install(ctx: &Ctx<'js>, fidelity: bool) -> rquickjs::Result<Kit<'js>> {
-        let factory: Function = ctx.eval(KIT_SOURCE)?;
+        let factory: Function = crate::bytecode::eval_internal(ctx, KIT_SOURCE)?;
         let parts: Array = factory.call(())?;
         let class_of = |index: usize| -> rquickjs::Result<qjs::JSClassID> {
             let sample: Value = parts.get(index)?;
@@ -198,11 +250,22 @@ impl<'js> Kit<'js> {
             make_error: parts.get(17)?,
             binding_error_class: parts.get(18)?,
             capability_error_class: parts.get(19)?,
+            lost_type: parts.get(20)?,
+            object_proto: parts.get(21)?,
+            array_proto: parts.get(22)?,
+            function_proto: parts.get(23)?,
+            unshared: parts.get(24)?,
             to_json_key: rquickjs::Atom::from_str(ctx.clone(), "toJSON")?,
             fidelity,
         };
         let _ = ctx.store_userdata(kit.clone());
         Ok(kit)
+    }
+
+    /// Whether a prototype every script shares holds `key`, so that reading it
+    /// off a script value could reach what another mod planted there.
+    fn shares(&self, key: &rquickjs::Atom<'js>) -> rquickjs::Result<bool> {
+        Ok(self.array_proto.contains_key(key.clone())? || self.function_proto.contains_key(key.clone())?)
     }
 
     /// The runtime's kit.
@@ -309,8 +372,40 @@ pub(crate) fn install_result_helper<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()>
         }
         Ok(object.into_value())
     })?;
-    crate::internals::of(ctx)?.set(RESULT_HELPER, helper)
+    crate::internals::of(ctx)?.set(RESULT_HELPER, helper)?;
+    crate::internals::run::<_, ()>(ctx, "", NAMED_DATA, ())
 }
+
+/// `object[key]`, except that a property found on `Object.prototype`,
+/// `Array.prototype` or the function prototype, which every script shares,
+/// reads as `undefined`: what is there may be another mod's.
+pub(crate) fn unshared_get<'js>(ctx: &Ctx<'js>, object: &Object<'js>, key: &rquickjs::Atom<'js>) -> rquickjs::Result<Value<'js>> {
+    let kit = Kit::of(ctx)?;
+    if kit.shares(key)? {
+        kit.unshared.call((object.clone(), key.to_js_string()?))
+    } else {
+        object.get(key.clone())
+    }
+}
+
+/// `internals.namedData(object, name)`: the value of `name` on `object` or
+/// its prototype chain when it is a data property, read by descriptor, so an
+/// accessor any script planted never runs; `undefined` otherwise, and for
+/// one found on a prototype every script shares.
+const NAMED_DATA: &str = r#"
+    var protoOf = Object.getPrototypeOf;
+    var sharedProtos = [Object.prototype, Array.prototype, protoOf(function () {})];
+    put(internals, 'namedData', function (object, name) {
+        var current = object;
+        for (var depth = 0; current !== null && depth < 64; depth++) {
+            if (current === sharedProtos[0] || current === sharedProtos[1] || current === sharedProtos[2]) return undefined;
+            var descriptor = ownDescriptor(current, name);
+            if (descriptor !== undefined) return ownDescriptor(descriptor, 'value') !== undefined ? descriptor.value : undefined;
+            current = protoOf(current);
+        }
+        return undefined;
+    });
+"#;
 
 /// A script string as Rust text, with each lone surrogate as U+FFFD.
 pub(crate) fn lossy_text<'js>(ctx: &Ctx<'js>, text: &rquickjs::String<'js>) -> String {
@@ -524,7 +619,9 @@ fn build_node<'a, 'js>(
                 {
                     return Ok(Built::Done(function.into_value()));
                 }
-                return Ok(Built::Done(Value::new_undefined(ctx.clone())));
+                if crate::callback::issued(token) {
+                    return Ok(Built::Done(Value::new_undefined(ctx.clone())));
+                }
             }
             Built::Open(Object::new(ctx.clone())?, Children::Object(map.iter()))
         }
@@ -602,6 +699,16 @@ pub(crate) fn to_json<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> serde_json::Va
 /// value is a cycle or a BigInt with value fidelity off, or is nested deeper
 /// than [`MAX_DEPTH`].
 pub(crate) fn try_to_json<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<serde_json::Value, CrossError<'js>> {
+    try_to_json_at(ctx, value, None)
+}
+
+/// [`try_to_json`], reporting at `site` a built-in that crosses as a plain
+/// object (see [`crate::notice`]).
+pub(crate) fn try_to_json_at<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    site: Option<crate::notice::Site<'_>>,
+) -> Result<serde_json::Value, CrossError<'js>> {
     let kit = Kit::of(ctx).map_err(|e| CrossError::Refused(e.to_string()))?;
     let fidelity = kit.fidelity;
     let special = |special: Special| if fidelity { special.to_value() } else { serde_json::Value::Null };
@@ -627,7 +734,9 @@ pub(crate) fn try_to_json<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<ser
         }
         _ => {}
     }
-    let encoded = Encoder::new(ctx, &kit).encode(value.clone(), Key::Root, false)?;
+    let mut encoder = Encoder::new(ctx, &kit);
+    encoder.at_site(site);
+    let encoded = encoder.encode(value.clone(), Key::Root, false)?;
     Ok(encoded.unwrap_or(serde_json::Value::Null))
 }
 
@@ -651,10 +760,12 @@ pub(crate) fn try_field_to_json<'js>(
     value: &Value<'js>,
     key: &rquickjs::Atom<'js>,
     depth: usize,
+    site: Option<crate::notice::Site<'_>>,
 ) -> Result<Option<serde_json::Value>, CrossError<'js>> {
     let kit = Kit::of(ctx).map_err(|e| CrossError::Refused(e.to_string()))?;
     let mut encoder = Encoder::new(ctx, &kit);
     encoder.floor = depth;
+    encoder.at_site(site);
     encoder.encode(value.clone(), Key::Name(key.clone()), false)
 }
 
@@ -667,10 +778,12 @@ pub(crate) fn args_to_json<'js>(
     args: &[Value<'js>],
     functions: &mut Vec<Function<'js>>,
     token: &dyn Fn(usize) -> String,
+    binding: &str,
 ) -> Result<Vec<serde_json::Value>, CrossError<'js>> {
     let kit = Kit::of(ctx).map_err(|e| CrossError::Refused(e.to_string()))?;
     let mut encoder = Encoder::new(ctx, &kit);
     encoder.functions = Functions::Collect(functions, token);
+    encoder.site = Some(crate::notice::Site::Argument(binding));
     let mut out = Vec::with_capacity(args.len());
     for arg in args {
         let arg = arg.clone();
@@ -701,6 +814,9 @@ pub(crate) fn crossing_tape<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs:
         symbols_anywhere: true,
         tape: Some(Vec::new()),
         floor: 0,
+        site: None,
+        copy_named: false,
+        shared_to_json: std::cell::Cell::new(None),
     };
     let leaf = match encoder.encode(value, Key::Root, true) {
         Ok(leaf) => leaf.unwrap_or(serde_json::Value::Null),
@@ -836,11 +952,146 @@ struct Encoder<'a, 'js> {
     /// How many containers enclose the value being encoded, counted against
     /// [`MAX_DEPTH`] as if they were open on the stack.
     floor: usize,
+    /// Where the value is crossing, for a notice naming a built-in that
+    /// crosses as a plain object; `None` reports nothing.
+    site: Option<crate::notice::Site<'a>>,
+    /// Copies `name`, `message`, and `stack` onto a top-level object that
+    /// lacks them as its own enumerable properties, as a script's result
+    /// carries them: so an `Error` result reaches the host with all three.
+    copy_named: bool,
+    /// Whether a prototype every script shares holds `toJSON`, once asked; a
+    /// `toJSON` found there is never applied, since it may be another mod's.
+    shared_to_json: std::cell::Cell<Option<bool>>,
 }
+
+const NAMED: [&str; 3] = ["name", "message", "stack"];
 
 impl<'a, 'js> Encoder<'a, 'js> {
     fn new(ctx: &'a Ctx<'js>, kit: &'a Kit<'js>) -> Self {
-        Self { ctx, kit, functions: Functions::Skip, fidelity: kit.fidelity, symbols_anywhere: false, tape: None, floor: 0 }
+        Self {
+            ctx,
+            kit,
+            functions: Functions::Skip,
+            fidelity: kit.fidelity,
+            symbols_anywhere: false,
+            tape: None,
+            floor: 0,
+            site: None,
+            copy_named: false,
+            shared_to_json: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Whether a shared prototype holds `toJSON`, asked once per crossing.
+    fn shares_to_json(&self) -> rquickjs::Result<bool> {
+        if let Some(known) = self.shared_to_json.get() {
+            return Ok(known);
+        }
+        let known = self.kit.shares(&self.kit.to_json_key)?;
+        self.shared_to_json.set(Some(known));
+        Ok(known)
+    }
+
+    /// Reports at `site`, and copies `name`, `message`, and `stack` onto the
+    /// top-level object when the site is a script's result: an execution
+    /// result, an export's, a hook handler's, or an event subscriber's.
+    fn at_site(&mut self, site: Option<crate::notice::Site<'a>>) {
+        use crate::notice::Site;
+        self.copy_named = matches!(site, Some(Site::Execute | Site::Export(_) | Site::Hook(_) | Site::Event(_)));
+        self.site = site;
+    }
+
+    /// Adds `name`, `message`, and `stack` from `source` to a finished
+    /// top-level object that lacks them, each read by descriptor along the
+    /// prototype chain, so only a data property counts and no accessor a
+    /// script planted runs. One whose crossing throws is left out; the
+    /// execution limit's stop still ends the crossing.
+    fn add_named(&mut self, source: &Value<'js>, out: &mut serde_json::Map<String, serde_json::Value>) -> Result<(), CrossError<'js>> {
+        if source.as_object().is_none() {
+            return Ok(());
+        }
+        let named_data: Function = crate::internals::get(self.ctx, "namedData").map_err(|e| self.engine(e))?;
+        for name in NAMED {
+            if out.contains_key(name) {
+                continue;
+            }
+            let read = match named_data.call::<_, Value>((source.clone(), name)) {
+                Ok(read) => read,
+                Err(rquickjs::Error::Exception) => {
+                    self.uncaught()?;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if read.is_undefined() {
+                continue;
+            }
+            let key = rquickjs::Atom::from_str(self.ctx.clone(), name).map_err(|e| self.engine(e))?;
+            let copy_named = std::mem::replace(&mut self.copy_named, false);
+            self.floor += 1;
+            let encoded = self.encode(read, Key::Name(key), false);
+            self.floor -= 1;
+            self.copy_named = copy_named;
+            match encoded {
+                Ok(Some(value)) => {
+                    out.insert(name.to_string(), value);
+                }
+                Ok(None) => {}
+                Err(CrossError::Thrown(thrown)) => {
+                    // SAFETY: `thrown` is a live value owned by this context.
+                    if unsafe { qjs::JS_IsUncatchableError(thrown.as_raw()) } {
+                        return Err(CrossError::Thrown(thrown));
+                    }
+                }
+                Err(CrossError::Refused(_)) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Clears a pending exception a read threw, unless the script cannot catch
+    /// it (the execution limit), which ends the crossing.
+    fn uncaught(&self) -> Result<(), CrossError<'js>> {
+        let thrown = self.ctx.catch();
+        // SAFETY: `thrown` is a live value owned by this context.
+        if unsafe { qjs::JS_IsUncatchableError(thrown.as_raw()) } {
+            return Err(CrossError::Thrown(thrown));
+        }
+        Ok(())
+    }
+
+    /// Reports `value` at the encoder's site when it is a built-in whose
+    /// contents live outside its own properties, so it crosses as a plain
+    /// object of whatever own properties it has. A proxy crosses as the value
+    /// its traps present and is never examined.
+    fn note_lost(&mut self, value: &Value<'js>) {
+        let Some(site) = self.site else {
+            return;
+        };
+        if value.is_array() {
+            return;
+        }
+        // SAFETY: `value` is a live value owned by this context.
+        if unsafe { qjs::JS_IsProxy(value.as_raw()) } {
+            return;
+        }
+        let Some(proto) = value.as_object().and_then(Object::get_prototype) else {
+            return;
+        };
+        if proto == self.kit.object_proto {
+            return;
+        }
+        match self.kit.lost_type.call::<_, Option<String>>((value.clone(), proto)) {
+            Ok(Some(name)) => {
+                self.site = None;
+                crate::notice::lost(self.ctx, &name, site);
+            }
+            Ok(None) => {}
+            Err(rquickjs::Error::Exception) => {
+                let _ = self.ctx.catch();
+            }
+            Err(_) => {}
+        }
     }
 
     fn engine(&self, error: rquickjs::Error) -> CrossError<'js> {
@@ -855,6 +1106,7 @@ impl<'a, 'js> Encoder<'a, 'js> {
     /// a top-level argument), which a holder omits or writes as `null`.
     fn encode(&mut self, root: Value<'js>, key: Key<'js>, top_level: bool) -> Result<Option<serde_json::Value>, CrossError<'js>> {
         let mut stack: Vec<Frame<'js>> = Vec::new();
+        let named_source = (self.copy_named && self.tape.is_none() && root.is_object() && !root.is_function()).then(|| root.clone());
         match self.step(root, key, None, &stack, top_level)? {
             Step::Done(value) => return Ok(Some(value)),
             Step::Skip => return Ok(None),
@@ -886,6 +1138,16 @@ impl<'a, 'js> Encoder<'a, 'js> {
                     continue;
                 }
                 let slot = frame.slot.clone();
+                let mut frame = frame;
+                if stack.is_empty()
+                    && let (Some(source), Body::Object { out, .. }) = (named_source.as_ref(), &mut frame.body)
+                {
+                    let mut out = std::mem::take(out);
+                    self.add_named(source, &mut out)?;
+                    if let Body::Object { out: slot_out, .. } = &mut frame.body {
+                        *slot_out = out;
+                    }
+                }
                 let value = frame.finish();
                 match stack.last_mut() {
                     Some(parent) => parent.put(slot, value),
@@ -1025,6 +1287,7 @@ impl<'a, 'js> Encoder<'a, 'js> {
                 if stack.len() + self.floor >= MAX_DEPTH {
                     return Err(CrossError::Refused(too_deep()));
                 }
+                self.note_lost(&value);
                 Step::Open(self.open(value, slot)?)
             }
         })
@@ -1062,7 +1325,11 @@ impl<'a, 'js> Encoder<'a, 'js> {
     /// script cannot catch (the execution limit) still ends the crossing.
     fn apply_to_json(&self, value: Value<'js>, key: &Key<'js>) -> Result<Value<'js>, CrossError<'js>> {
         let to_json: Value = match value.as_object() {
-            Some(object) => object.get(self.kit.to_json_key.clone()),
+            Some(object) => match self.shares_to_json() {
+                Ok(false) => object.get(self.kit.to_json_key.clone()),
+                Ok(true) => self.kit.to_json_of.call((value.clone(),)),
+                Err(e) => Err(e),
+            },
             None => self.kit.to_json_of.call((value.clone(),)),
         }
         .map_err(|e| self.engine(e))?;

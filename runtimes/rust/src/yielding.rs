@@ -44,11 +44,101 @@ impl<T> AssertSend<T> {
     }
 }
 
+/// Waits for a native promise to settle, reading its state natively and
+/// waking through `internals.watchSettle`, so no `then` or `constructor` a
+/// script planted runs. With `give_up` it resolves to `None` once nothing is
+/// left that could settle the promise: no job is queued and no async host
+/// work is outstanding.
+pub(crate) struct Settling<'js> {
+    promise: rquickjs::Promise<'js>,
+    waker: Option<std::rc::Rc<std::cell::RefCell<Waker>>>,
+    give_up: bool,
+}
+
+impl<'js> Settling<'js> {
+    pub(crate) fn new(promise: rquickjs::Promise<'js>, give_up: bool) -> Self {
+        Self { promise, waker: None, give_up }
+    }
+
+    fn quiet(&self) -> bool {
+        let ctx = self.promise.ctx();
+        !crate::dispatch::jobs_pending(ctx)
+            && !crate::sandbox::HostWork::of(ctx).is_some_and(|work| work.outstanding())
+    }
+}
+
+impl<'js> Future for Settling<'js> {
+    type Output = Option<rquickjs::Result<rquickjs::Value<'js>>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if let Some(result) = self.promise.result::<rquickjs::Value<'js>>() {
+            return Poll::Ready(Some(result));
+        }
+        match self.waker {
+            Some(ref waker) => waker.borrow_mut().clone_from(cx.waker()),
+            None => {
+                let shared = std::rc::Rc::new(std::cell::RefCell::new(cx.waker().clone()));
+                let wake_from = shared.clone();
+                let ctx = self.promise.ctx().clone();
+                if let (Ok(wake), Ok(watch)) = (
+                    rquickjs::Function::new(ctx.clone(), move || wake_from.borrow().wake_by_ref()),
+                    crate::internals::get::<rquickjs::Function>(&ctx, "watchSettle"),
+                ) {
+                    let _ = watch.call::<_, rquickjs::Value>((self.promise.clone(), wake));
+                }
+                self.waker = Some(shared);
+            }
+        }
+        if self.give_up && self.quiet() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }
+}
+
+/// [`Settling`] that waits however long the promise takes.
+pub(crate) fn settled(promise: rquickjs::Promise<'_>) -> Settled<'_> {
+    Settled(Settling::new(promise, false))
+}
+
+pub(crate) struct Settled<'js>(Settling<'js>);
+
+impl<'js> Future for Settled<'js> {
+    type Output = rquickjs::Result<rquickjs::Value<'js>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.0).poll(cx) {
+            Poll::Ready(Some(result)) => Poll::Ready(result),
+            _ => Poll::Pending,
+        }
+    }
+}
+
+/// Pending once, then ready: parks the task until something that holds its
+/// waker (a spawned host future the engine just polled) wakes it.
+#[derive(Default)]
+pub(crate) struct UntilWoken {
+    parked: bool,
+}
+
+impl Future for UntilWoken {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<()> {
+        if self.parked {
+            return Poll::Ready(());
+        }
+        self.parked = true;
+        Poll::Pending
+    }
+}
+
 /// The budget of one yielding call, shared between the poll wrapper, the
 /// in-context abort check, and the watcher thread.
 pub(crate) struct Watch {
     deadline: Instant,
     debug_clock: Option<Arc<AtomicU64>>,
+    host: Mutex<Option<crate::host_time::FrameHost>>,
     token: Option<CancellationToken>,
     call_token: Mutex<Option<CallToken>>,
     interrupted: Arc<AtomicBool>,
@@ -64,6 +154,7 @@ impl Watch {
         Arc::new(Self {
             deadline: frame.deadline,
             debug_clock: frame.debug_clock.clone(),
+            host: Mutex::new(frame.host.clone()),
             token: frame.token.clone(),
             call_token: Mutex::new(frame.call_token.clone()),
             interrupted: frame.interrupted.clone(),
@@ -80,6 +171,12 @@ impl Watch {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Charges the call only for its own running time from here on; see
+    /// [`crate::host_time`].
+    pub(crate) fn adopt_host(&self, host: crate::host_time::FrameHost) {
+        *self.host.lock().unwrap_or_else(|p| p.into_inner()) = Some(host);
     }
 
     fn adopt_call_token(&self, token: Option<CallToken>) {
@@ -105,7 +202,14 @@ impl Watch {
             .as_ref()
             .map(|c| Duration::from_millis(c.load(Ordering::Relaxed)))
             .unwrap_or_default();
-        if self.interrupted.load(Ordering::Relaxed) || Instant::now() >= self.deadline + paused {
+        let host = self
+            .host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(crate::host_time::FrameHost::credit)
+            .unwrap_or_default();
+        if self.interrupted.load(Ordering::Relaxed) || Instant::now() >= self.deadline + paused + host {
             self.interrupted.store(true, Ordering::Relaxed);
             return Some(XriptError::ExecutionLimit {
                 limit: "timeout_ms".into(),
@@ -212,12 +316,18 @@ pub(crate) struct Governed<'a, F: Future> {
 }
 
 impl<'a, F: Future> Governed<'a, F> {
-    pub(crate) fn new(runtime: &'a XriptRuntime, frame: InterruptFrame, watch: Arc<Watch>, inner: F) -> Self {
+    pub(crate) fn new(runtime: &'a XriptRuntime, mut frame: InterruptFrame, watch: Arc<Watch>, inner: F) -> Self {
+        let lane = runtime.caller_context().fork();
+        if let Some(clock) = runtime.probe().host_clock() {
+            let host = clock.mark(Some(lane.id()));
+            watch.adopt_host(host.clone());
+            frame.host = Some(host);
+        }
         Self {
             runtime,
             frame,
             watch,
-            lane: runtime.caller_context().fork(),
+            lane,
             inner: Some(Box::pin(inner)),
             started: false,
         }
@@ -237,6 +347,7 @@ impl<'a, F: Future> Governed<'a, F> {
         let _frame = self.runtime.push_interrupt_frame(frame);
         let _lane = self.runtime.caller_context().activate(lane);
         let _held = crate::reentry::Holding::of(self.runtime.context_key());
+        let _running = self.runtime.probe().host_clock().map(|clock| clock.park(lane).running());
         let polled = inner.as_mut().poll(cx);
         if polled.is_ready() {
             self.watch.finish();
@@ -263,5 +374,8 @@ impl<F: Future> Drop for Governed<'_, F> {
         }
         self.watch.finish();
         self.runtime.probe().release_lane(self.lane.id());
+        if let Some(clock) = self.runtime.probe().host_clock() {
+            clock.release(self.lane.id());
+        }
     }
 }

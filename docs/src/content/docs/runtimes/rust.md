@@ -99,7 +99,7 @@ let runtime = create_runtime_from_value(manifest, RuntimeOptions {
 |-------|------|-------------|
 | `host_bindings` | `HostBindings` | Map of binding names to host functions |
 | `capabilities` | `Vec<String>` | List of capabilities granted to this script |
-| `console` | `ConsoleHandler` | Console output routing (`log`, `warn`, `error`, plus an optional severity sink) |
+| `console` | `ConsoleHandler` | Console output routing (`log`, `warn`, `error`, plus an optional severity sink); also receives the runtime's crossing notices at warn severity, one per crossing site, when a value crosses the boundary as less than it was |
 | `cancellation` | `Option<CancellationToken>` | Host-driven cooperative cancellation token; `None` to disable |
 | `audit` | `Option<AuditSink>` | Per-capability audit channel fired once per allowed binding invocation; `None` to disable |
 | `hard_limits` | `Option<HardLimits>` | Host-imposed ceilings clamping the manifest's `limits`; `None` for manifest-only limits |
@@ -108,6 +108,7 @@ let runtime = create_runtime_from_value(manifest, RuntimeOptions {
 | `debug` | `Option<DebugOptions>` | DAP-shaped debug session options; `None` for zero-overhead off |
 | `mode` | `RuntimeMode` | `Sync` (default) settles async bindings on the interpreter thread; `Async` hands script pending promises and yields. See [Async Host Bindings](#async-host-bindings) |
 | `host_events` | `bool` | Host events mode: the manifest's top-level `events` binding is the script-visible `events` in place of the built-in bus. See [A host's own event bus](#a-hosts-own-event-bus) |
+| `host_time` | `HostTime` | `HostTime::Excluded` stops charging host time (sync binding calls, parking on async bindings) to `timeout_ms`; `Counted`, the default, keeps wall-clock budgets. See [Host time](/spec/execution/#host-time) |
 
 ### Host Bindings
 
@@ -182,6 +183,25 @@ let result = runtime.execute("2 + 2")?;
 | `value` | `serde_json::Value` | The result of the last expression |
 | `duration_ms` | `f64` | Wall-clock execution time in milliseconds |
 
+### Compiled scripts
+
+A host that runs the same large script in many runtimes, or on every launch, can parse it once. `compile` turns source into bytecode without running it, and `execute_compiled` runs that bytecode as `execute` would run the source, skipping the parse:
+
+```rust
+let compiled = runtime.compile(&bundle)?;            // a syntax error fails here
+std::fs::write(cache_path, &compiled)?;              // the host's own cache
+// later, in this runtime or another one built by the same binary:
+let result = other_runtime.execute_compiled(&std::fs::read(cache_path)?)?;
+```
+
+`compile_async` and `execute_compiled_async` are the twins for `execute_async`, compiling the source as the body of an async function. Each runs only what its own compile produced.
+
+Compiled code runs under everything source runs under. The locked function constructors, the sealed globals, `timeout_ms`, cancellation and caller identity belong to the runtime, not to the code, so the bytes change nothing about what a script may do.
+
+The bytes are for a host caching **its own** scripts. QuickJS does not validate bytecode as it reads it, and malformed bytecode can corrupt memory, so the result is wrapped in an envelope that names the build that wrote it (the `xript-runtime` version, the QuickJS version, the target, and a fingerprint of the engine's bytecode format) and carries a checksum of the payload. `execute_compiled` refuses with `XriptError::CompiledScript` anything whose envelope does not match this build, whose checksum fails, or that was compiled for the other execute call, before the engine reads a byte of it: a stale cache after an upgrade, or a damaged file, is refused rather than loaded. The envelope is not a signature, and it cannot make bytes from anyone else safe. Never pass bytecode from a mod, a user, or a download to `execute_compiled`; mods always load from source, and nothing in mod loading reads bytecode.
+
+This is a capability of the Rust runtime alone. The JavaScript, Node and C# runtimes have no equivalent, and a manifest or mod never depends on it.
+
 ## Error Types
 
 All errors are variants of `XriptError`:
@@ -199,6 +219,7 @@ All errors are variants of `XriptError`:
 | `ImportDenied { mod_name, specifier }` | A mod attempted to import an external module |
 | `CommonJsDetected { mod_name, artifact }` | A mod entry used CommonJS (`require` / `module.exports`) instead of ES modules |
 | `HostEvents { message }` | Under `host_events`: construction without a top-level `events` binding or alongside an `events` catalogue, or a call into the built-in bus's host API |
+| `CompiledScript { message }` | `execute_compiled` refused bytes before reading them: not a compiled script, written by another build, compiled for the other execute call, or damaged |
 | `Engine(String)` | QuickJS engine error |
 | `Json(serde_json::Error)` | Manifest JSON parsing failed |
 | `Io(std::io::Error)` | File I/O failed (for `create_runtime_from_file`) |
@@ -207,11 +228,13 @@ All errors are variants of `XriptError`:
 
 The sandbox provides a restricted JavaScript environment powered by QuickJS (native, via rquickjs):
 
-**Available:** `Math`, `JSON`, `Date`, `Number`, `String`, `Boolean`, `Array`, `Object`, `Map`, `Set`, `Promise`, `RegExp`, `Symbol`, `Proxy`, `Reflect`, typed arrays, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, and standard error constructors.
+**Available:** `Math`, `JSON`, `Date`, `Number`, `String`, `Boolean`, `Array`, `Object`, `Map`, `Set`, `Promise`, `RegExp`, `Symbol`, `Proxy`, `Reflect`, typed arrays, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `queueMicrotask`, and standard error constructors. The full list, the same on every runtime, is in [Built-in Globals](/spec/bindings/#the-globals-a-sandbox-promises). `performance` and `DOMException`, which the engine carries, are removed; a mod gets time from the host.
 
 **Blocked:** `eval`, `new Function`, `process`, `require`, `import`, `fetch`, `setTimeout`, `setInterval`, and all Node.js/browser-specific globals.
 
 **Frozen namespaces:** Namespace objects are frozen with `Object.freeze`. Scripts cannot add, remove, or reassign namespace members.
+
+**Script mode:** A classic mod entry, `execute` code, and a script compiled with `compile` run in sloppy mode, as in every other runtime; a module entry is strict. A write to a frozen namespace is dropped rather than thrown, and a top-level `var` over a binding root is refused at load.
 
 **Execution limits:** The `timeout_ms` field in the manifest's `limits` section controls how long a script can run (default 5000ms). The `memory_mb` field controls maximum heap size. The `max_stack_depth` field controls the maximum call stack size.
 
@@ -253,6 +276,9 @@ pub struct ModInstance {
     pub version: String,
     pub fragments: Vec<FragmentInstance>,
     pub provides: Vec<ProviderRole>,
+    pub data: HashMap<String, Vec<serde_json::Value>>,
+    pub diagnostics: Vec<ModDiagnostic>,
+    /* ... */
 }
 ```
 
@@ -336,7 +362,11 @@ let mod_instance = rt.load_mod(
 )?;
 ```
 
-Fragments declared `inline: true` carry their HTML in the manifest directly; non-inline fragments resolve their `source` path against the `fragment_sources` map. `entry_source` runs after validation but before `load_mod` returns; if it throws, `load_mod` returns `XriptError::ModEntry { mod_name, message }`. Pass `None` to have the runtime look every script the entry names (`ModManifest::entry_scripts()`) up in `fragment_sources`; a script it cannot find is `XriptError::MissingEntryScript { mod_name, script }`, checked before any script runs. Setting `RuntimeOptions::entry_errors` to `EntryErrorPolicy::Report` loads such a mod anyway and records the failure on `ModInstance::diagnostics`; every load-time finding (including warnings like markup in a non-inline `source`) also reaches the optional `on_mod_diagnostic` sink. The returned `ModInstance` exposes the mod's `id`, `name`, `version`, sanitized `fragments`, and any `provides` (provider-role declarations; see [Slot & Role Resolution](#slot--role-resolution)).
+Fragments declared `inline: true` carry their HTML in the manifest directly; non-inline fragments resolve their `source` path against the `fragment_sources` map. `entry_source` runs after validation but before `load_mod` returns; if it throws, `load_mod` returns `XriptError::ModEntry { mod_name, message }`. Pass `None` to have the runtime look every script the entry names (`ModManifest::entry_scripts()`) up in `fragment_sources`; a script it cannot find is `XriptError::MissingEntryScript { mod_name, script }`, checked before any script runs. Setting `RuntimeOptions::entry_errors` to `EntryErrorPolicy::Report` loads such a mod anyway and records the failure on `ModInstance::diagnostics`; every load-time finding (including warnings like markup in a non-inline `source`) also reaches the optional `on_mod_diagnostic` sink. The returned `ModInstance` exposes the mod's `id`, `name`, `version`, sanitized `fragments`, any `provides` (provider-role declarations; see [Slot & Role Resolution](#slot--role-resolution)), and `data`, the mod's data fills keyed by slot id, and `exports()` lists the names the mod registered once its entry ran. A data fill is any fill of a slot that is not a role, hook or command slot and that does not carry a string `format` and a string `source`; the runtime never mounts, calls or interprets it, and carries each one verbatim, in declaration order, for the host to read.
+
+A slot that declares a `capability` refuses fills from a mod that isn't granted it, and the load fails with `XriptError::ManifestValidation` naming the slot and the capability. Two grant sets are in play. Role, hook, command and data fills are gated by the runtime's `RuntimeOptions::capabilities`. Fragment fills are gated by the `granted_capabilities` passed to `load_mod`. That per-load set narrows nothing else: it does not gate the other fill kinds, and it does not gate bindings, which always check the runtime's set at call time.
+
+To have a typo in a fill's handler fail the load instead of every later call, set `RuntimeOptions::export_refs`: `Some(ExportRefPolicy::Throw)` refuses a mod whose fragment handler, hook fill, or command fill names an export its entry never registered (`XriptError::ModEntry` naming each one), and `Some(ExportRefPolicy::Report)` loads it with one `missing-export` diagnostic per dangling reference. Left `None`, the first dangling reference raises `unchecked-export-ref` on `on_deprecation`. A classic entry that declares the same top-level function twice loads with a `duplicate-declaration` warning naming the lines. See [Export references](/spec/mod-manifest/#export-references).
 
 A mod entry may be a classic script (using `xript.exports.register(...)`) or an ES module (`entry.format: "module"`); top-level named function exports auto-register as host-invokable. A mod that attempts an external `import` fails with `XriptError::ImportDenied`, and a mod entry carrying CommonJS (`require` / `module.exports`) fails with `XriptError::CommonJsDetected`.
 
@@ -372,6 +402,28 @@ for handler_ops in &ops_per_handler {
 ```
 
 The host walks the operations and applies each mutation to its own UI layer.
+
+A handler that throws stops only itself: the operations it queued before throwing are kept, and the handlers after it still run.
+
+## Handler Failures and Unhandled Rejections
+
+A hook handler, hook fill, `events` subscriber, or fragment lifecycle handler that throws contributes `undefined`, and the rest still run. A hook handler that returns a promise is settled before it is read, by `fire_hook` and `fire_hook_async` alike; a promise that rejects contributes `undefined`. Two opt-in sinks let a host hear what the sandbox would otherwise swallow:
+
+```rust
+use std::sync::Arc;
+
+let options = RuntimeOptions {
+    on_hook_error: Some(Arc::new(|e: &HookError| {
+        eprintln!("[{}] {} {}: {}: {}", e.mod_id.as_deref().unwrap_or("host"), e.kind.as_str(), e.id, e.name, e.message);
+    })),
+    on_unhandled_rejection: Some(Arc::new(|r: &UnhandledRejection| {
+        eprintln!("unhandled rejection: {}: {}", r.name, r.message);
+    })),
+    ..Default::default()
+};
+```
+
+`on_hook_error` is called once for each failure, with the hook id, event id, or fragment id, the phase or lifecycle, and the mod that registered the handler. `on_unhandled_rejection` uses the QuickJS host promise rejection tracker: a rejection that still has no handler when the host call ends (or at `idle()`, for an async binding that settles after its call returned) is reported once, with the mod that was running when it rejected. A sink that panics changes nothing. See [Hooks](/spec/hooks#handler-errors).
 
 ## Host-Invoke Exports
 

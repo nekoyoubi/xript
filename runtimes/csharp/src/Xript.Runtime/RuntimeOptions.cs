@@ -49,11 +49,39 @@ public class RuntimeOptions
     public EntryErrorPolicy EntryErrors { get; set; } = EntryErrorPolicy.Throw;
 
     /// <summary>
+    /// What <c>LoadMod</c> does, once a mod's entry has run, about a fill (fragment handler,
+    /// hook fill, command fill) that names an export the entry never registered.
+    /// <see cref="ExportRefPolicy.Throw"/> refuses the mod with a <see cref="ModEntryException"/>
+    /// naming each missing export; <see cref="ExportRefPolicy.Report"/> records a
+    /// <c>missing-export</c> diagnostic per dangling reference and loads it. Null (the default)
+    /// checks nothing at load, and the first dangling reference raises
+    /// <c>unchecked-export-ref</c> on the deprecation channel.
+    /// </summary>
+    public ExportRefPolicy? ExportRefs { get; set; }
+
+    /// <summary>
     /// Receives every load-time <see cref="ModDiagnostic"/>, under either entry error policy.
     /// The same findings land on <see cref="ModInstance.Diagnostics"/>. A throwing callback is
     /// contained and does not change whether a mod loads.
     /// </summary>
     public Action<ModDiagnostic>? OnModDiagnostic { get; set; }
+
+    /// <summary>
+    /// Receives every handler failure the runtime swallows: a hook handler or hook fill that threw
+    /// or whose promise settled rejected, an <c>events</c> subscriber that threw, and a fragment
+    /// lifecycle handler that threw. The fire's results are the same with or without it, and a
+    /// throwing callback is contained. Without it no thrown value is read. Held to
+    /// <c>spec/hook-error-tests.json</c>.
+    /// </summary>
+    public Action<HookError>? OnHookError { get; set; }
+
+    /// <summary>
+    /// Receives every promise rejection in the sandbox that still has no handler when the host
+    /// call that queued it ends, its job queue drained, in the order they rejected. A rejection
+    /// that gains a handler first is never reported. A throwing callback is contained. Held to
+    /// <c>spec/rejection-tests.json</c>.
+    /// </summary>
+    public Action<UnhandledRejection>? OnUnhandledRejection { get; set; }
 
     /// <summary>
     /// Receives each <see cref="Deprecation"/> the runtime raises, at most once per code per
@@ -88,6 +116,16 @@ public class RuntimeOptions
     /// script in this mode and throws the same exception. Off by default.
     /// </summary>
     public bool HostEvents { get; set; }
+
+    /// <summary>
+    /// Whether time spent in host code counts against <c>timeout_ms</c>. Off stops charging a call
+    /// for the time inside a host binding, less the script the binding calls back into; every
+    /// budget in force moves back by that much, so only the script's own running time spends it.
+    /// A script that never stops is still stopped. With it off the budget rests on the inline
+    /// deadline check alone, without Jint's timeout interval or a real-time cancellation timer.
+    /// On by default, which counts wall-clock time.
+    /// </summary>
+    public bool CountHostTime { get; set; } = true;
 
     /// <summary>
     /// Replaces the clock every call budget is measured on, in <see cref="System.Diagnostics.Stopwatch"/>

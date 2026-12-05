@@ -1,0 +1,52 @@
+{
+	"description": "Conformance corpus for the language mode code runs in. A classic (non-module) mod entry and host code run through `execute` are sloppy-mode scripts in every runtime, as a browser runs a classic script: an implicit global assignment creates the global, `this` in a plain function call is the global object, and the strict-only refusals do not apply. Module entries are always strict, as every ES module is, and are outside this file.",
+	"notes": [
+		"Per case, and once per path in `paths` (`execute` and `entry`), build a fresh runtime from `manifest`. On the `execute` path, run `script` through `execute`. On the `entry` path, load a mod built from { xript: '0.10', name: 'mode-probe', version: '1.0.0', entry: 'main.js' } with `script` as its entry script `main.js`; the load must succeed. Then run `seen` through `execute`; its value must equal `expected`.",
+		"Every `script` ends by assigning its finding to `seen` without declaring it, so the assignment itself is an implicit global: a strict-mode runtime would fail every case at that statement.",
+		"A runtime whose `execute` runs host code as a function body (the Rust runtime in async mode) runs it in the same sloppy mode, so every case holds there too."
+	],
+	"manifest": { "xript": "0.10", "name": "mode-host" },
+	"paths": ["execute", "entry"],
+	"cases": [
+		{
+			"name": "an implicit global assignment creates the global",
+			"script": "undeclared = 5;\nseen = typeof undeclared + ':' + undeclared;",
+			"expected": "number:5"
+		},
+		{
+			"name": "this in a plain function call is the global object",
+			"script": "seen = (function () { return this === globalThis; })();",
+			"expected": true
+		},
+		{
+			"name": "arguments.callee is the running function",
+			"script": "seen = (function probe() { return arguments.callee === probe; })();",
+			"expected": true
+		},
+		{
+			"name": "with reads names from its object",
+			"script": "seen = (function () { var o = { k: 'from-with' }; with (o) { return k; } })();",
+			"expected": "from-with"
+		},
+		{
+			"name": "a legacy octal literal reads as octal",
+			"script": "seen = 010 + 0;",
+			"expected": 8
+		},
+		{
+			"name": "duplicate parameter names are allowed and the last one wins",
+			"script": "seen = (function (a, a) { return a; })(1, 2);",
+			"expected": 2
+		},
+		{
+			"name": "assigning to a frozen object's property is ignored without throwing",
+			"script": "seen = (function () { var o = Object.freeze({ a: 1 }); o.a = 2; return o.a; })();",
+			"expected": 1
+		},
+		{
+			"name": "assigning to a host binding is ignored without throwing",
+			"script": "seen = (function () { try { xript = 1; return typeof xript; } catch (e) { return 'threw'; } })();",
+			"expected": "object"
+		}
+	]
+}

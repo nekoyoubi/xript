@@ -232,16 +232,48 @@ public static class FragmentBinder
     /// An expression always writes, because a computed result has no absent state to fall
     /// back from.
     /// </summary>
-    public static string? BindValue(string source, IReadOnlyDictionary<string, object?> bindings)
+    public static string? BindValue(string source, IReadOnlyDictionary<string, object?> bindings) =>
+        BindTyped(source, bindings) is { } bound ? ExprValue.Render(bound.Value) : null;
+
+    /// <summary>
+    /// The bound value before rendering, or <c>null</c> when the binding writes nothing.
+    /// Whether it reaches the node instead of its rendered string depends on what the
+    /// target prop declares; see <see cref="RoutePropValueDetailed(FormatProfile, string, string, string, PropValue?, out PropRouteRefusal)"/>.
+    /// </summary>
+    private static Bound? BindTyped(string source, IReadOnlyDictionary<string, object?> bindings)
     {
         var parsed = Xeg.ParseCached(source);
         if (parsed is { Kind: ExpressionKind.Expression })
-            return ExprValue.Render(Xeg.EvaluateAst(parsed.Ast, bindings));
+            return new Bound(Xeg.EvaluateAst(parsed.Ast, bindings));
 
         var name = parsed?.Ast is Ast.Name named ? named.Value : source;
         return bindings.TryGetValue(name, out var value)
-            ? ExprValue.Render(ExprValue.Normalize(value))
+            ? new Bound(ExprValue.Normalize(value))
             : null;
+    }
+
+    private sealed record Bound(object? Value);
+
+    private static PropValue ToPropValue(object? value) => value switch
+    {
+        null => PropValue.Null,
+        bool b => PropValue.Of(b),
+        double d => PropValue.Of(d),
+        string s => PropValue.Of(s),
+        List<object?> items => new PropValue.Arr(items.Select(ToPropValue).ToList()),
+        Dictionary<string, object?> members => new PropValue.Obj(ToPropMap(members)),
+        _ => PropValue.Null,
+    };
+
+    private static PropMap ToPropMap(Dictionary<string, object?> members)
+    {
+        var map = new PropMap();
+        foreach (var (key, member) in members)
+        {
+            if (FragmentTree.ForbiddenPropNames.Contains(key)) continue;
+            map.Set(key, ToPropValue(member));
+        }
+        return map;
     }
 
     private static FragmentNode BindNode(
@@ -273,9 +305,10 @@ public static class FragmentBinder
         }
 
         if (props.Get("data-bind") is PropValue.Str binding
-            && BindValue(binding.Value, bindings) is { } written)
+            && BindTyped(binding.Value, bindings) is { } bound)
         {
             var target = BindTarget(profile, element);
+            var written = ExprValue.Render(bound.Value);
 
             if (target == "children")
             {
@@ -283,7 +316,8 @@ public static class FragmentBinder
             }
             else
             {
-                var routed = RoutePropValueDetailed(profile, element.Name, target, written, out var refusal);
+                var routed = RoutePropValueDetailed(
+                    profile, element.Name, target, written, ToPropValue(bound.Value), out var refusal);
                 if (routed is not null) props.Set(target, routed);
                 else ctx.Diagnostics.Add(BindRefusal(element.Name, target, refusal, path));
             }
@@ -319,7 +353,18 @@ public static class FragmentBinder
     /// <c>null</c> result was refused so the caller can surface it.
     /// </summary>
     public static PropValue? RoutePropValueDetailed(
-        FormatProfile profile, string nodeName, string prop, string value, out PropRouteRefusal refusal)
+        FormatProfile profile, string nodeName, string prop, string value, out PropRouteRefusal refusal) =>
+        RoutePropValueDetailed(profile, nodeName, prop, value, null, out refusal);
+
+    /// <summary>
+    /// <see cref="RoutePropValueDetailed(FormatProfile, string, string, string, out PropRouteRefusal)"/>
+    /// with the value before it was rendered. A declared prop with the inert <c>text</c> sink
+    /// whose <c>type</c> leaves out <c>"string"</c> takes <paramref name="typed"/> instead of
+    /// <paramref name="value"/> when <paramref name="typed"/> matches that type, so a number
+    /// prop receives <c>0.62</c> rather than <c>"0.62"</c>.
+    /// </summary>
+    public static PropValue? RoutePropValueDetailed(
+        FormatProfile profile, string nodeName, string prop, string value, PropValue? typed, out PropRouteRefusal refusal)
     {
         refusal = PropRouteRefusal.Rejected;
 
@@ -331,7 +376,15 @@ public static class FragmentBinder
                 refusal = PropRouteRefusal.Undeclared;
                 return null;
             }
-            if (definition.Sink == Sink.Text) return PropValue.Of(value);
+            if (definition.Sink == Sink.Text)
+            {
+                return typed is not null
+                    && definition.Type is { } types
+                    && !types.Contains("string")
+                    && VocabularySanitizer.MatchesJsonType(typed, types)
+                    ? typed
+                    : PropValue.Of(value);
+            }
             var cleaned = VocabularySanitizer.ApplySink(definition.Sink, value, profile.Schemes);
             return cleaned is null ? null : PropValue.Of(cleaned);
         }

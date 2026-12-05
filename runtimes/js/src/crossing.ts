@@ -30,6 +30,50 @@ const UNTRACKED_CONTAINERS = 900;
 export const TOO_DEEP_MESSAGE = `a value nested deeper than ${MAX_CROSSING_DEPTH} levels cannot cross the host boundary`;
 
 /**
+ * `lostType(value, proto)` names a built-in whose contents live in internal slots rather than in
+ * own enumerable properties, so it crosses the host boundary as a plain object of whatever own
+ * properties it has: a `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `Promise`, `RegExp`,
+ * `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, or a typed array. Anything else, a class
+ * instance included, answers `null`. Each check is a native brand check that runs no script code.
+ * The Rust and C# runtimes evaluate the same text.
+ */
+export const LOST_TYPE_SOURCE = `var lostType = (function () {
+		var apply = Reflect.apply;
+		var describe = Object.getOwnPropertyDescriptor;
+		function getter(proto, key) {
+			var descriptor = describe(proto, key);
+			return descriptor === undefined ? undefined : descriptor.get;
+		}
+		var brands = [];
+		function brand(name, check) {
+			if (typeof check === "function") brands[brands.length] = [name, check];
+		}
+		brand("Map", Map.prototype.has);
+		brand("Set", Set.prototype.has);
+		brand("WeakMap", WeakMap.prototype.has);
+		brand("WeakSet", WeakSet.prototype.has);
+		if (typeof WeakRef === "function") brand("WeakRef", WeakRef.prototype.deref);
+		brand("ArrayBuffer", getter(ArrayBuffer.prototype, "byteLength"));
+		if (typeof SharedArrayBuffer === "function") brand("SharedArrayBuffer", getter(SharedArrayBuffer.prototype, "byteLength"));
+		brand("DataView", getter(DataView.prototype, "byteLength"));
+		brand("RegExp", getter(RegExp.prototype, "source"));
+		var typedName = getter(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag);
+		var PromiseProto = Promise.prototype;
+		return function (value, proto) {
+			if (proto === PromiseProto) return "Promise";
+			var name = apply(typedName, value, []);
+			if (typeof name === "string") return name;
+			for (var i = 0; i < brands.length; i++) {
+				try {
+					apply(brands[i][1], value, []);
+					return brands[i][0];
+				} catch (error) {}
+			}
+			return null;
+		};
+	})();`;
+
+/**
  * The sandbox half of every value crossing between host and sandbox, evaluated once per context
  * before any script runs, so everything it calls is captured untouched.
  *
@@ -41,7 +85,10 @@ export const TOO_DEEP_MESSAGE = `a value nested deeper than ${MAX_CROSSING_DEPTH
  * leaves. Wrapper objects unwrap first. So `undefined`, `NaN`, the infinities, `-0`, BigInts,
  * and script functions survive at any depth, and each getter runs once, read by
  * `JSON.stringify` itself. A value with no marker crosses as plain JSON text; one with a marker
- * crosses as `[json, leaves]`, and the host turns the markers back into values.
+ * crosses as `[json, leaves]`, and the host turns the markers back into values. When the value
+ * holds a built-in `lostType` names, the first such name rides along as one more element: plain
+ * JSON text then crosses as `[json, null, name]`, `[json, leaves]` as `[json, leaves, name]`, and
+ * a tape as `[buffer, text, leaves, name]`.
  *
  * Following which containers the pass is inside costs a comparison per value, so it starts only
  * past `UNTRACKED_CONTAINERS` containers, from the holder in hand, which bounds how deep the
@@ -72,7 +119,9 @@ export const TOO_DEEP_MESSAGE = `a value nested deeper than ${MAX_CROSSING_DEPTH
  * keys in order, `toJSON`, wrapper objects unwrapped, symbols dropped), except that it keeps the
  * values JSON cannot spell, keeps a cycle as a back-reference, skips a `toJSON` that throws so
  * the object crosses by its own properties, and keeps script functions for the host to decide
- * about. A getter that throws fails the crossing with its own error. A value nested past
+ * about. A `toJSON`, `name`, `message`, or `stack` that would be read from `Object.prototype`,
+ * `Array.prototype`, or `Function.prototype`, which every script shares, is treated as absent.
+ * A getter that throws fails the crossing with its own error. A value nested past
  * `MAX_CROSSING_DEPTH` is refused: `encode` returns a one-element array holding the refusal.
  * `copyNamed` copies `name`, `message`, and `stack` onto a top-level object that lacks them, as
  * a dump does for errors.
@@ -100,8 +149,9 @@ const crossingSource = (mark: string): string => `(function () {
 	var setProtoOf = Object.setPrototypeOf;
 	var ObjectProto = Object.prototype;
 	var ArrayProto = Array.prototype;
+	var FunctionProto = protoOf(function () {});
+	var reflectGet = Reflect.get;
 	var floor = Math.floor;
-	var toTag = method(Object.prototype.toString);
 	var joinAll = method(Array.prototype.join);
 	var slice = method(String.prototype.slice);
 	var charCodeAt = method(String.prototype.charCodeAt);
@@ -145,18 +195,44 @@ const crossingSource = (mark: string): string => `(function () {
 	var MARK_BIGINT = MARK + "b";
 	var MARK_CYCLE = MARK + "c";
 	var MARK_LEAF = MARK + "f";
+	${LOST_TYPE_SOURCE}
+	var lost = null;
+
+	function noteLost(value, proto) {
+		if (lost !== null || proto === ObjectProto || proto === ArrayProto || proto === null) return;
+		lost = lostType(value, proto);
+	}
 
 	function findDescriptor(value, key) {
 		for (var target = value; target !== null; target = protoOf(target)) {
+			if (isSharedProto(target) && sharedHolds(key)) return undefined;
 			var descriptor = ownDescriptor(target, key);
 			if (descriptor !== undefined) return descriptor;
 		}
 		return undefined;
 	}
 
+	function isSharedProto(target) {
+		return target === ObjectProto || target === ArrayProto || target === FunctionProto;
+	}
+
+	function sharedHolds(key) {
+		return ownDescriptor(ObjectProto, key) !== undefined || ownDescriptor(ArrayProto, key) !== undefined
+			|| (key !== "name" && ownDescriptor(FunctionProto, key) !== undefined);
+	}
+
+	function readUnshared(value, key) {
+		if (!sharedHolds(key)) return value[key];
+		var target = typeof value === "object" || typeof value === "function" ? value : protoOf(value);
+		for (; target !== null && !isSharedProto(target); target = protoOf(target)) {
+			if (ownDescriptor(target, key) !== undefined) return reflectGet(target, key, value);
+		}
+		return undefined;
+	}
+
 	function mayHold(descriptor, accepts) {
 		if (descriptor === undefined) return false;
-		return "get" in descriptor || "set" in descriptor || accepts(descriptor.value);
+		return hasOwn(descriptor, "get") || hasOwn(descriptor, "set") || accepts(descriptor.value);
 	}
 
 	function isFunction(value) {
@@ -192,22 +268,16 @@ const crossingSource = (mark: string): string => `(function () {
 	function unwrap(value) {
 		var proto = protoOf(value);
 		if (proto === ObjectProto || proto === ArrayProto || proto === null) return value;
-		var tag;
-		try {
-			tag = toTag(value);
-		} catch (error) {
-			return value;
-		}
-		if (tag === "[object Number]" && holds(numberValue, value)) return +value;
-		if (tag === "[object String]" && holds(stringValue, value)) return StringOf(value);
-		if (tag === "[object Boolean]" && holds(booleanValue, value)) return booleanValue(value);
-		if (tag === "[object BigInt]" && bigintValue !== null && holds(bigintValue, value)) return bigintValue(value);
+		if (holds(numberValue, value)) return numberValue(value);
+		if (holds(stringValue, value)) return stringValue(value);
+		if (holds(booleanValue, value)) return booleanValue(value);
+		if (bigintValue !== null && holds(bigintValue, value)) return bigintValue(value);
 		return value;
 	}
 
 	function prepare(key, value) {
 		if (value === null || (typeof value !== "object" && typeof value !== "function" && typeof value !== "bigint")) return value;
-		var toJSON = value.toJSON;
+		var toJSON = readUnshared(value, "toJSON");
 		if (typeof toJSON === "function") {
 			try {
 				value = apply(toJSON, value, [typeof key === "number" ? StringOf(key) : key]);
@@ -277,7 +347,7 @@ const crossingSource = (mark: string): string => `(function () {
 			if (emitted[name] === true) continue;
 			var value;
 			try {
-				value = source[name];
+				value = readUnshared(source, name);
 			} catch (error) {
 				continue;
 			}
@@ -341,6 +411,7 @@ const crossingSource = (mark: string): string => `(function () {
 		var frame = create(null);
 		frame.value = value;
 		frame.array = isArray(value);
+		if (lost === null && !frame.array) noteLost(value, protoOf(value));
 		frame.keys = frame.array ? null : keysOf(value);
 		frame.length = frame.array ? toLength(value.length) : frame.keys.length;
 		frame.index = 0;
@@ -484,10 +555,11 @@ const crossingSource = (mark: string): string => `(function () {
 			if (kind === "object") {
 				if (item === null) return item;
 				var proto = protoOf(item);
-				if (proto === NumberProto || proto === BigIntProto) {
+				if (proto !== ObjectProto && proto !== ArrayProto && proto !== null) {
 					var raw = unwrap(item);
-					if (raw !== item) return unwrapped(raw);
+					if (raw !== item) return typeof raw === "string" || typeof raw === "boolean" ? raw : unwrapped(raw);
 				}
+				noteLost(item, proto);
 				if (!tracking) {
 					if (++containers <= TRACK_AFTER) return item;
 					startTracking(this);
@@ -564,12 +636,27 @@ const crossingSource = (mark: string): string => `(function () {
 	// Array.prototype is itself an array, so any index key on it shows in its length; own keys list
 	// array indices first, so the first of Object.prototype's names settles the other.
 	function nativeStringifySafe() {
-		if (ArrayProto.length !== 0) return false;
+		if (ArrayProto.length !== 0 || sharedHolds("toJSON")) return false;
 		var first = ownNames(ObjectProto)[0];
 		return first === undefined || !(first[0] >= "0" && first[0] <= "9");
 	}
 
 	function encode(value, copyNamed, functionsCross) {
+		var outer = lost;
+		lost = null;
+		try {
+			var crossed = encodeValue(value, copyNamed, functionsCross);
+			if (lost === null) return crossed;
+			if (typeof crossed === "string") return [crossed, null, lost];
+			if (crossed[0] === TOO_DEEP) return crossed;
+			if (typeof crossed[0] === "string") return [crossed[0], crossed[1], lost];
+			return [crossed[0], crossed[1], crossed.length > 2 ? crossed[2] : null, lost];
+		} finally {
+			lost = outer;
+		}
+	}
+
+	function encodeValue(value, copyNamed, functionsCross) {
 		var named = copyNamed === true && needsNamed(value);
 		if (!named && nativeStringifySafe()) {
 			var crossed;
@@ -702,7 +789,59 @@ const crossingSource = (mark: string): string => `(function () {
 		return result;
 	}
 
-	return [encode, decode, codeUnits, parseJson];
+	var hasOwn = method(Object.prototype.hasOwnProperty);
+	var THROWN_FIELDS = ["name", "message", "stack", "export", "binding"];
+
+	function dataValue(value, key) {
+		for (var target = value; target !== null && !isSharedProto(target); target = protoOf(target)) {
+			var descriptor = ownDescriptor(target, key);
+			if (descriptor === undefined) continue;
+			return hasOwn(descriptor, "value") ? descriptor.value : undefined;
+		}
+		return undefined;
+	}
+
+	function isScalar(value) {
+		var kind = typeof value;
+		return kind === "string" || kind === "number" || kind === "boolean";
+	}
+
+	function describe(value) {
+		var entries = [];
+		var count = 0;
+		var seen = create(null);
+		function note(key, field) {
+			if (seen[key] === true) return;
+			seen[key] = true;
+			place(entries, count++, key);
+			place(entries, count++, field);
+		}
+		try {
+			var keys = keysOf(value);
+			for (var k = 0; k < keys.length; k++) {
+				var own = ownDescriptor(value, keys[k]);
+				if (own !== undefined && hasOwn(own, "value") && isScalar(own.value)) note(keys[k], own.value);
+			}
+			for (var i = 0; i < THROWN_FIELDS.length; i++) {
+				var field = dataValue(value, THROWN_FIELDS[i]);
+				if (isScalar(field)) note(THROWN_FIELDS[i], field);
+			}
+			var owners = dataValue(value, "owners");
+			if (isArray(owners)) {
+				var list = [];
+				var listed = 0;
+				var length = ownDescriptor(owners, "length").value;
+				for (var at = 0; at < length; at++) {
+					var owner = ownDescriptor(owners, StringOf(at));
+					if (owner !== undefined && hasOwn(owner, "value") && typeof owner.value === "string") place(list, listed++, owner.value);
+				}
+				note("owners", list);
+			}
+		} catch (error) {}
+		return entries;
+	}
+
+	return [encode, decode, codeUnits, parseJson, describe];
 })()`;
 
 interface CrossingHelpers {
@@ -710,6 +849,7 @@ interface CrossingHelpers {
 	decode: QuickJSHandle;
 	codeUnits: QuickJSHandle;
 	parseJson: QuickJSHandle;
+	describe: QuickJSHandle;
 	/** The prefix of every marker string this context's `encode` writes. */
 	mark: string;
 }
@@ -738,6 +878,7 @@ function crossingFor(context: Context): CrossingHelpers {
 				decode: context.getProp(triple, 1),
 				codeUnits: context.getProp(triple, 2),
 				parseJson: context.getProp(triple, 3),
+				describe: context.getProp(triple, 4),
 				mark,
 			};
 		} finally {
@@ -758,7 +899,7 @@ export function releaseCrossing(context: Context): void {
 	const helpers = helpersByContext.get(context);
 	if (!helpers) return;
 	helpersByContext.delete(context);
-	for (const handle of [helpers.encode, helpers.decode, helpers.codeUnits, helpers.parseJson]) {
+	for (const handle of [helpers.encode, helpers.decode, helpers.codeUnits, helpers.parseJson, helpers.describe]) {
 		if (handle.alive) handle.dispose();
 	}
 }
@@ -909,7 +1050,7 @@ export class InboundTape {
 		try {
 			parts.push(context.newArrayBuffer(bytes));
 			parts.push(text === "" ? context.undefined : context.newString(text));
-			return context.unwrapResult(context.callFunction(crossingFor(context).decode, context.undefined, ...parts, ...this.leaves));
+			return unwrapCall(context, context.callFunction(crossingFor(context).decode, context.undefined, ...parts, ...this.leaves));
 		} finally {
 			this.discard(context);
 			for (const handle of parts) release(context, handle);
@@ -930,7 +1071,7 @@ export class InboundTape {
 export function parseIntoSandbox(context: Context, value: unknown): QuickJSHandle {
 	const json = context.newString(JSON.stringify(value));
 	try {
-		return context.unwrapResult(context.callFunction(crossingFor(context).parseJson, context.undefined, json));
+		return unwrapCall(context, context.callFunction(crossingFor(context).parseJson, context.undefined, json));
 	} finally {
 		json.dispose();
 	}
@@ -952,6 +1093,11 @@ export interface ReadOptions {
 	 * budget interrupt, or a getter's own throw. Without it the error is raised on the host.
 	 */
 	onStopped?: (error: QuickJSHandle) => void;
+	/**
+	 * Receives the name of the first built-in in the value that crossed as a plain object
+	 * because its contents live outside its own properties (see `LOST_TYPE_SOURCE`).
+	 */
+	onLost?: (type: string) => void;
 }
 
 /**
@@ -993,8 +1139,111 @@ function readString(context: Context, handle: QuickJSHandle): string {
 	return walk(context, handle, {}) as string;
 }
 
+/**
+ * Reads a primitive without running any script code. An object or function, whose contents a
+ * script controls, reads as `undefined`. The caller keeps ownership of `handle`.
+ */
+export function readPrimitive(context: Context, handle: QuickJSHandle): unknown {
+	switch (context.typeof(handle)) {
+		case "string": return context.getString(handle);
+		case "number": return context.getNumber(handle);
+		case "bigint": return context.getBigInt(handle);
+		case "boolean": return context.sameValue(handle, context.true);
+		case "symbol": return readSymbol(context, handle);
+		case "object": return context.sameValue(handle, context.null) ? null : undefined;
+		default: return undefined;
+	}
+}
+
+/** Reads a string, or `null` for anything else, without running any script code. */
+export function textOf(context: Context, handle: QuickJSHandle | undefined): string | null {
+	if (handle === undefined || context.typeof(handle) !== "string") return null;
+	return context.getString(handle);
+}
+
+/** The fields the host reads from a value a script threw. */
+export interface ThrownRecord {
+	name?: string;
+	message?: string;
+	stack?: string;
+	export?: string;
+	binding?: string;
+	owners?: string[];
+}
+
+/**
+ * Reads a value a script threw without running any of the script's code: no getter, setter,
+ * or `toJSON` a script defined runs, on the value or on a prototype. A primitive reads as
+ * itself; an object reads as a {@link ThrownRecord} of the fields it holds as data, own or
+ * inherited. The caller keeps ownership of `handle`.
+ */
+export function readThrown(context: Context, handle: QuickJSHandle): unknown {
+	const kind = context.typeof(handle);
+	if (kind !== "object" && kind !== "function") return readPrimitive(context, handle);
+	if (context.sameValue(handle, context.null)) return null;
+	const helpers = crossingFor(context);
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const result = context.callFunction(helpers.describe, context.undefined, handle);
+		if (result.error) {
+			result.error.dispose();
+			continue;
+		}
+		try {
+			return readThrownRecord(context, result.value);
+		} finally {
+			result.value.dispose();
+		}
+	}
+	return {};
+}
+
+function readThrownRecord(context: Context, entries: QuickJSHandle): ThrownRecord & Record<string, unknown> {
+	const thrown: Record<string, unknown> = {};
+	for (let at = 0, count = readOwnLength(context, entries); at + 1 < count; at += 2) {
+		const keyHandle = context.getProp(entries, at);
+		const key = textOf(context, keyHandle);
+		keyHandle.dispose();
+		const field = context.getProp(entries, at + 1);
+		try {
+			if (key === null) continue;
+			if (context.typeof(field) !== "object") {
+				thrown[key] = readPrimitive(context, field);
+				continue;
+			}
+			const list: string[] = [];
+			for (let index = 0, length = readOwnLength(context, field); index < length; index++) {
+				const owner = context.getProp(field, index);
+				const text = textOf(context, owner);
+				owner.dispose();
+				if (text !== null) list.push(text);
+			}
+			thrown[key] = list;
+		} finally {
+			field.dispose();
+		}
+	}
+	return thrown;
+}
+
+/** The length of an array the runtime's own sandbox-side code built. */
+function readOwnLength(context: Context, array: QuickJSHandle): number {
+	const lengthHandle = context.getProp(array, "length");
+	const length = readPrimitive(context, lengthHandle);
+	lengthHandle.dispose();
+	return typeof length === "number" ? length : 0;
+}
+
+/**
+ * `context.unwrapResult` for a call that may fail once scripts have run: the failure is read
+ * with {@link readThrown} rather than dumped, so no accessor a script defined runs.
+ */
+export function unwrapCall(context: Context, result: { error?: QuickJSHandle; value?: QuickJSHandle }): QuickJSHandle {
+	if (result.error) raiseFromSandbox(context, result.error);
+	return result.value as QuickJSHandle;
+}
+
 function raiseFromSandbox(context: Context, error: QuickJSHandle): never {
-	const dumped = context.dump(error) as { name?: unknown; message?: unknown } | unknown;
+	const dumped = readThrown(context, error);
 	error.dispose();
 	if (dumped !== null && typeof dumped === "object") {
 		const record = dumped as { name?: unknown; message?: unknown };
@@ -1032,6 +1281,7 @@ function walk(context: Context, handle: QuickJSHandle, options: ReadOptions): un
 				const leavesHandle = context.getProp(tape, 1);
 				try {
 					if (context.typeof(leavesHandle) === "undefined") throw new CrossingRefusal(context.getString(bufferHandle));
+					reportLost(context, tape, 2, options);
 					const leaves = context.typeof(leavesHandle) === "object" && !context.sameValue(leavesHandle, context.null) ? leavesHandle : null;
 					return new MarkReader(context, helpers.mark, leaves, options).read(JSON.parse(context.getString(bufferHandle)));
 				} finally {
@@ -1042,6 +1292,7 @@ function walk(context: Context, handle: QuickJSHandle, options: ReadOptions): un
 		} finally {
 			bufferHandle.dispose();
 		}
+		reportLost(context, tape, 3, options);
 		const [codeCount, numberCount, textLength, leafCount] = new Float64Array(bytes, 0, 4);
 		const numbers = new Float64Array(bytes, 32, numberCount);
 		const codes = new Uint8Array(bytes, 32 + numberCount * 8, codeCount);
@@ -1054,6 +1305,16 @@ function walk(context: Context, handle: QuickJSHandle, options: ReadOptions): un
 		}
 	} finally {
 		tape.dispose();
+	}
+}
+
+function reportLost(context: Context, tape: QuickJSHandle, index: number, options: ReadOptions): void {
+	if (!options.onLost) return;
+	const lost = context.getProp(tape, index);
+	try {
+		if (context.typeof(lost) === "string") options.onLost(context.getString(lost));
+	} finally {
+		lost.dispose();
 	}
 }
 
@@ -1075,7 +1336,7 @@ function readText(context: Context, helpers: CrossingHelpers, tape: QuickJSHandl
 	try {
 		const text = context.getString(textHandle);
 		if (text.length === length) return text;
-		const buffer = context.unwrapResult(context.callFunction(helpers.codeUnits, context.undefined, textHandle));
+		const buffer = unwrapCall(context, context.callFunction(helpers.codeUnits, context.undefined, textHandle));
 		try {
 			return fromCodeUnits(new Uint16Array(copyBuffer(context, buffer)));
 		} finally {

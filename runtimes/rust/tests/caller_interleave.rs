@@ -136,7 +136,7 @@ fn subscriptions_made_after_an_await_belong_to_the_subscribing_mod() {
 }
 
 #[test]
-fn a_continuation_that_outlives_its_call_has_no_owner() {
+fn a_continuation_that_outlives_its_call_keeps_the_mod_that_called_the_binding() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let handle = handle(seen.clone());
     assert_eq!(handle.invoke_mod_export("mod-a", "dangle", &[json!("a"), json!(10)]).wait().unwrap(), json!("mod-a"));
@@ -144,6 +144,6 @@ fn a_continuation_that_outlives_its_call_has_no_owner() {
     parked.wait().unwrap();
     let seen = seen.lock().unwrap().clone();
     assert!(seen.contains(&"a:returned=mod-a".to_string()), "{seen:?}");
-    assert!(seen.contains(&"a:late=null".to_string()), "{seen:?}");
-    assert_own_mods(&seen.iter().filter(|entry| !entry.starts_with("a:late")).cloned().collect::<Vec<_>>());
+    assert!(seen.contains(&"a:late=mod-a".to_string()), "{seen:?}");
+    assert_own_mods(&seen);
 }

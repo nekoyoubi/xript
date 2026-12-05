@@ -95,7 +95,7 @@ A renderer does not sanitize. A renderer does not check whether a node is allowe
 
 `data-bind` has already been resolved against the host's bindings and written into the node — into its children as a text node, or into the prop the vocabulary's `bindTo` names, routed through that prop's sink. The renderer never sees a bindings map. **The renderer is not given one, on purpose.**
 
-> **Bound values keep their JSON type.** A `data-bind` that resolves to `0.62` writes the number `0.62`, not the string `"0.62"`. This is what makes a numeric widget — a gauge ratio, a sparkline series — drawable from the tree alone. Where a vocabulary's `bindTo` prop is textual, the runtime stringifies; where the profile types it as something else, it does not.
+> **Bound values keep their JSON type.** A `data-bind` that resolves to `0.62` writes the number `0.62`, not the string `"0.62"`. This is what makes a numeric widget — a gauge ratio, a sparkline series — drawable from the tree alone. Where a vocabulary's `bindTo` prop is textual, the runtime stringifies; where the profile types it as something else, it does not. The full rule is in [Binding into a vocabulary](./fragment-formats.md#binding-into-a-vocabulary).
 
 `data-bind` and `data-if` props remain on the bound node as authoring residue. A renderer ignores them. They are not removed because the HTML projection and round-tripping still need them, and removing them would be a breaking change to hosts that read them today.
 
@@ -242,7 +242,7 @@ A renderer that does all seven is a tree-walk and a switch statement. That is th
 | resolved interpolation in text | yes | yes | yes | yes |
 | `diagnostics` | yes | yes | yes | yes |
 | ops targetable by `path` | yes | yes | yes | not yet |
-| typed (non-stringified) bound values | not yet | not yet | yes | not yet |
+| typed (non-stringified) bound values | yes | yes | yes | yes |
 | engine-free consumption of the tree types | yes (plain objects) | yes (plain objects) | yes (`xript-tree`) | yes (plain records) |
 
 Nothing in the remaining column is a per-engine fidelity limit. Unlike the debug protocol, where rquickjs genuinely cannot offer a per-line hook, the tree contract asks nothing of the JS engine at all: it is produced after the sandbox has finished. All four can hand back the same shape, and the ways they currently do not are decisions, not constraints.

@@ -172,14 +172,16 @@ function schemaId(schema: object): string | undefined {
 }
 
 const LEGACY_SCHEMA_IDS: Record<string, string[]> = {
-	"https://xript.dev/schema/manifest/v0.10.json": [
+	"https://xript.dev/schema/manifest/v0.11.json": [
+		"https://xript.dev/schema/manifest/v0.10.json",
 		"https://xript.dev/schema/manifest/v0.9.json",
 		"https://xript.dev/schema/manifest/v0.8.json",
 		"https://xript.dev/schema/manifest/v0.7.json",
 		"https://xript.dev/schema/manifest/v0.6.json",
 		"https://xript.dev/schema/manifest/v0.3.json",
 	],
-	"https://xript.dev/schema/mod-manifest/v0.10.json": [
+	"https://xript.dev/schema/mod-manifest/v0.11.json": [
+		"https://xript.dev/schema/mod-manifest/v0.10.json",
 		"https://xript.dev/schema/mod-manifest/v0.9.json",
 		"https://xript.dev/schema/mod-manifest/v0.8.json",
 		"https://xript.dev/schema/mod-manifest/v0.7.json",

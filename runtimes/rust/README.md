@@ -194,6 +194,28 @@ let name = retained.call_async(&[json!(7)]).await?;
 
 Between script calls it runs on a fresh budget, and on an async-mode runtime it yields while the promise waits on an async binding. Called nested (from inside a binding of the same runtime, or from another callback) it runs in place on the calling script's budget and is ready on its first poll. A rejection fails with `CallbackError::Threw` carrying its message, and a budget stop with `CallbackError::Limit`.
 
+### Compiled scripts
+
+`compile(code)` turns a script into bytecode without running it; `execute_compiled(&bytes)` runs it as `execute` runs the source, minus the parse, which dominates the cost of a large bundled script. `compile_async` and `execute_compiled_async` are the twins for `execute_async`.
+
+```rust
+let compiled = rt.compile(&bundle)?;          // a syntax error fails here
+std::fs::write(&cache, &compiled)?;
+let result = rt.execute_compiled(&std::fs::read(&cache)?)?;
+```
+
+Compiled code runs under exactly what source runs under: locked function constructors, sealed globals, `timeout_ms`, cancellation, caller identity. The bytes are for a host caching its own scripts. QuickJS does not validate bytecode, and malformed bytecode can corrupt memory, so the bytes carry an envelope naming the build that wrote them (`xript-runtime` version, QuickJS version, target, and a fingerprint of the engine's bytecode format) and a checksum of the payload; anything that does not match this build, fails its checksum, or was compiled for the other execute call is refused with `XriptError::CompiledScript` before the engine sees it. That catches a stale cache or a damaged file, not a forged one: never run bytecode that came from a mod, a user, or a download. Mods always load from source. This is specific to the Rust runtime.
+
+### Building many runtimes from one manifest
+
+`create_runtime` parses and deserializes the manifest on every call, which for a large manifest is most of the construction cost. A host building many runtimes from one manifest can parse it once and share it: `XriptRuntime::with_shared(Arc<Manifest>, loaded_mods, options)`. Run `tests/startup_cost.rs` (`cargo test --release --test startup_cost -- --ignored --nocapture`) to see both paths for a few manifest shapes.
+
+### Mod fills and grants
+
+`load_mod` sorts each of a mod's `fills` by its target slot: a role, hook or command slot takes that kind of fill, a fill carrying a string `format` and a string `source` is a fragment, and anything else is a data fill. Data fills land verbatim on `ModInstance::data`, keyed by slot id and in declaration order; the runtime never mounts, calls or interprets them.
+
+A slot that declares a `capability` refuses fills from a mod that isn't granted it, and the load fails with `XriptError::ManifestValidation`. Role, hook, command and data fills are gated by `RuntimeOptions::capabilities`. Fragment fills are gated by the `granted_capabilities` passed to `load_mod`. That per-load set narrows nothing else: not the other fill kinds, and not bindings, which always check `RuntimeOptions::capabilities` at call time.
+
 ### Hook phases
 
 `fire_hook(hook, &payload)` runs every handler registered for a hook, whatever phase it registered under. `fire_hook_phase(hook, phase, data)` runs one phase alone, the way the JavaScript runtimes' `fireHook(hook, { phase, data })` does:
@@ -217,7 +239,7 @@ let rt = create_runtime(manifest_json, RuntimeOptions {
 })?;
 ```
 
-That binding is then the `events` mods see, in place of the built-in bus. It is installed like any other binding: capability-gated, called with caller identity, and sealed once the runtime is built, so no mod can replace or delete it (or any of its members). Construction fails with `XriptError::HostEvents` when the manifest declares no top-level `events` binding. A manifest `events` catalogue is allowed beside it; it documents the host's events and is wired to no script-visible bus. In this mode no script can subscribe to the built-in bus, so its host API (`emit`, `emit_tagged`, `emit_async`, `cancel_owned`, `declare_event`, on `XriptRuntime`, `XriptHandle` and `XriptPool`) fails with `XriptError::HostEvents` rather than answering an empty list. Hooks and event-typed slots are untouched. Without the option nothing changes. `spec/host-events-tests.json` is the conformance corpus.
+That binding is then the `events` mods see, in place of the built-in bus. It is installed like any other binding: capability-gated, called with caller identity, and sealed once the runtime is built, so no mod can replace or delete it (or any of its members). Construction fails with `XriptError::HostEvents` when the manifest declares no top-level `events` binding. A manifest `events` catalogue is allowed beside it; it documents the host's events and is wired to no script-visible bus. In this mode no script can subscribe to the built-in bus, so its host API (`emit`, `emit_tagged`, `emit_async`, `cancel_owned`, `declare_event`, on `XriptRuntime`, `XriptHandle` and `XriptPool`) fails with `XriptError::HostEvents` rather than answering an empty list. Hooks and event-typed slots are untouched. Without the option the built-in bus is installed as `events` over the binding, with or without a catalogue, and `binding-shadows-builtin` is raised. `spec/host-events-tests.json` is the conformance corpus.
 
 ### Values across the boundary
 
@@ -259,7 +281,7 @@ let rt = create_local_runtime(manifest, RuntimeOptions::default(), local)?;
 `rquickjs-sys` 0.10 ships no bindings for `wasm32-unknown-emscripten`, and its `wasm32-wasip1` ones assume a 64-bit layout, wrong for 32-bit wasm. Build with the `bindgen` feature so bindings are generated for the real target, with libclang installed and pointed at the emscripten sysroot, and compile QuickJS's C as position-independent code so it can link into a `SIDE_MODULE=2`:
 
 ```toml
-xript-runtime = { version = "0.10", default-features = false, features = ["bindgen"] }
+xript-runtime = { version = "0.11", default-features = false, features = ["bindgen"] }
 ```
 
 ```sh

@@ -1,6 +1,6 @@
 {
 	"$schema": "https://json-schema.org/draft/2020-12/schema",
-	"$id": "https://xript.dev/schema/manifest/v0.10.json",
+	"$id": "https://xript.dev/schema/manifest/v0.11.json",
 	"title": "xript Manifest",
 	"description": "Declarative manifest for xript-enabled applications. Defines the API surface, capabilities, and documentation for modders.",
 	"type": "object",
@@ -177,7 +177,7 @@
 			"type": "string",
 			"pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9]*)+$",
 			"maxLength": 128,
-			"description": "A host-declared vocabulary id: two or more lowercase dot-separated segments, e.g. 'xtyle.components'. Single-segment ids name the built-in vocabularies and are referenceable but not declarable."
+			"description": "A host-declared vocabulary id: two or more lowercase dot-separated segments, e.g. 'acme.widgets'. Single-segment ids name the built-in vocabularies and are referenceable but not declarable."
 		},
 		"vocabularyRef": {
 			"anyOf": [

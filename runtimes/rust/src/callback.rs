@@ -18,7 +18,7 @@
 //! script never learns a token's nonce, and plain script data shaped like a
 //! marker is never taken for a callback.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
@@ -284,9 +284,10 @@ pub(crate) fn call_detached<'js>(
     args: &[serde_json::Value],
     interrupted: &AtomicBool,
 ) -> Result<serde_json::Value, CallbackError> {
+    let _script = crate::host_time::script_runs(crate::reentry::key_of(ctx));
     let js_args = host_args(ctx, binding, args)?;
     let outcome: rquickjs::Result<Value> = {
-        let _depth = DepthGuard::enter();
+        let _depth = DepthGuard::enter(ctx);
         function.call((Rest(js_args),))
     };
     let exception = match outcome {
@@ -334,6 +335,7 @@ fn call_returning<'js>(
     args: &[serde_json::Value],
     interrupted: &AtomicBool,
 ) -> Result<Returned<'js>, CallbackError> {
+    let _script = crate::host_time::script_runs(crate::reentry::key_of(ctx));
     let js_args = host_args(ctx, binding, args)?;
     let value: Value = match function.call((Rest(js_args),)) {
         Ok(value) => value,
@@ -374,6 +376,7 @@ pub(crate) fn call_settling<'js>(
     args: &[serde_json::Value],
     interrupted: &AtomicBool,
 ) -> Result<serde_json::Value, CallbackError> {
+    let _script = crate::host_time::script_runs(crate::reentry::key_of(ctx));
     let promise = match call_returning(ctx, function, binding, args, interrupted)? {
         Returned::Value(value) => return read_result(ctx, binding, &value, interrupted),
         Returned::Promise(promise) => promise,
@@ -416,8 +419,11 @@ pub(crate) async fn call_settling_async<'js>(
         Returned::Value(value) => return read_result(ctx, binding, &value, interrupted),
         Returned::Promise(promise) => promise,
     };
-    crate::sandbox::drain_jobs(ctx);
-    match crate::yielding::Abortable::new(promise.into_future::<Value>(), watch).await {
+    {
+        let _script = crate::host_time::script_runs(crate::reentry::key_of(ctx));
+        crate::sandbox::drain_jobs(ctx);
+    }
+    match crate::yielding::Abortable::new(crate::yielding::settled(promise), watch).await {
         Ok(Ok(value)) => read_result(ctx, binding, &value, interrupted),
         Ok(Err(_)) => Err(failure(binding, &ctx.catch(), interrupted)),
         Err(_) => Err(CallbackError::Limit { binding: binding.to_string() }),
@@ -432,7 +438,8 @@ fn read_result<'js>(
     value: &Value<'js>,
     interrupted: &AtomicBool,
 ) -> Result<serde_json::Value, CallbackError> {
-    match crate::marshal::try_to_json(ctx, value) {
+    let _script = crate::host_time::script_runs(crate::reentry::key_of(ctx));
+    match crate::marshal::try_to_json_at(ctx, value, Some(crate::notice::Site::Callback(binding))) {
         Ok(json) => Ok(json),
         Err(crate::marshal::CrossError::Thrown(thrown)) => Err(failure(binding, &thrown, interrupted)),
         Err(crate::marshal::CrossError::Refused(message)) => Err(threw_text(
@@ -511,7 +518,7 @@ fn settled<'js>(ctx: &Ctx<'js>, binding: &str, value: Value<'js>) -> Result<serd
             }))
         }
     }
-    match crate::marshal::try_to_json(ctx, &value) {
+    match crate::marshal::try_to_json_at(ctx, &value, Some(crate::notice::Site::Callback(binding))) {
         Ok(json) => Ok(json),
         Err(crate::marshal::CrossError::Thrown(thrown)) => Err(Unsettled::Threw(thrown)),
         Err(crate::marshal::CrossError::Refused(message)) => Err(Unsettled::Error(CallbackError::Threw {
@@ -524,20 +531,44 @@ fn settled<'js>(ctx: &Ctx<'js>, binding: &str, value: Value<'js>) -> Result<serd
 
 thread_local! {
     static SCOPES: RefCell<Vec<(u64, u64, *const (dyn Invoke + 'static))>> = const { RefCell::new(Vec::new()) };
-    static DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// The context of every callback running on this thread, innermost last,
+    /// so one runtime's callback says nothing about another runtime's calls.
+    static RUNNING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
+
+/// The process-local key a call-scoped token's nonce is derived from. A token
+/// cannot be forged without it, and one this process issued stays
+/// recognizable after its call has ended.
+fn token_key() -> &'static RandomState {
+    static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    KEY.get_or_init(RandomState::new)
+}
+
+/// Whether `token` is a call-scoped token this process issued, whether or not
+/// its call is still running. Anything else shaped like a marker is plain data.
+pub(crate) fn issued(token: &str) -> bool {
+    let mut parts = token.splitn(4, ':');
+    let (Some(id), Some(index), Some(nonce)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(id), Ok(_), Ok(nonce)) = (id.parse::<u64>(), index.parse::<usize>(), nonce.parse::<u64>()) else {
+        return false;
+    };
+    parts.next().is_some() && id != 0 && token_key().hash_one(id) == nonce
+}
 
 /// Whether a scope with this id and nonce is live on the calling thread.
 fn scope_is_live(scope: u64, nonce: u64) -> bool {
     SCOPES.with(|scopes| scopes.borrow().iter().any(|(id, n, _)| *id != 0 && *id == scope && *n == nonce))
 }
 
-/// True while a callback is running on this thread; an async binding refuses
-/// to start inside one.
-pub(crate) fn inside_callback() -> bool {
-    DEPTH.with(|d| d.get() > 0)
+/// True while a callback of the runtime behind `ctx` is running on this
+/// thread; an async binding of that runtime refuses to start inside one.
+pub(crate) fn inside_callback(ctx: &Ctx<'_>) -> bool {
+    let key = crate::reentry::key_of(ctx);
+    RUNNING.with(|running| running.borrow().contains(&key))
 }
 
 /// One binding call's callbacks on the sandbox side.
@@ -555,10 +586,10 @@ pub(crate) struct CallScope<'js> {
 
 /// The id and nonce a binding call's callback tokens carry, fixed before its
 /// arguments are read so each function is spelled as its final token at once.
-/// A random, process-local nonce makes a token unforgeable: script data shaped
-/// like one cannot carry a live scope's nonce, so it never resolves, and a
-/// token handed back into the sandbox reaches script as the function it names
-/// (or `undefined`), never as the token.
+/// A nonce keyed by a random, process-local key makes a token unforgeable:
+/// script data shaped like one cannot carry a scope's nonce, so it never
+/// resolves, and a token handed back into the sandbox reaches script as the
+/// function it names (or `undefined`), never as the token.
 #[derive(Clone, Copy)]
 pub(crate) struct ScopeIdentity {
     id: u64,
@@ -573,7 +604,7 @@ impl ScopeIdentity {
 
     pub(crate) fn new() -> Self {
         let id = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
-        Self { id, nonce: RandomState::new().hash_one(id) }
+        Self { id, nonce: token_key().hash_one(id) }
     }
 
     /// The token for the `index`th function passed to `binding`.
@@ -683,10 +714,11 @@ impl<'js> CallScope<'js> {
                 binding: binding.to_string(),
             });
         }
+        let _script = crate::host_time::script_runs(crate::reentry::key_of(&self.ctx));
         let js_args = host_args(&self.ctx, binding, args)?;
 
         let outcome: rquickjs::Result<Value> = {
-            let _depth = DepthGuard::enter();
+            let _depth = DepthGuard::enter(&self.ctx);
             function.call((Rest(js_args),))
         };
 
@@ -762,18 +794,24 @@ impl Drop for ScopeGuard {
     }
 }
 
-struct DepthGuard;
+struct DepthGuard(usize);
 
 impl DepthGuard {
-    fn enter() -> Self {
-        DEPTH.with(|d| d.set(d.get() + 1));
-        DepthGuard
+    fn enter(ctx: &Ctx<'_>) -> Self {
+        let key = crate::reentry::key_of(ctx);
+        RUNNING.with(|running| running.borrow_mut().push(key));
+        DepthGuard(key)
     }
 }
 
 impl Drop for DepthGuard {
     fn drop(&mut self) {
-        DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        RUNNING.with(|running| {
+            let mut running = running.borrow_mut();
+            if let Some(at) = running.iter().rposition(|key| *key == self.0) {
+                running.remove(at);
+            }
+        });
     }
 }
 
@@ -839,8 +877,9 @@ impl Invoke for CallScope<'_> {
     }
 }
 
-/// Whether `value` is a promise or has a callable `then`. Reading `then` can
-/// throw (a getter, a revoked proxy); that throw is the caller's to report.
+/// Whether `value` is a promise or has a callable `then` of its own, one not
+/// found on a prototype every script shares. Reading `then` can throw (a
+/// getter, a revoked proxy); that throw is the caller's to report.
 fn is_thenable(value: &Value<'_>) -> rquickjs::Result<bool> {
     if value.is_promise() {
         return Ok(true);
@@ -848,7 +887,8 @@ fn is_thenable(value: &Value<'_>) -> rquickjs::Result<bool> {
     let Some(object) = value.as_object() else {
         return Ok(false);
     };
-    object.get::<_, Value>("then").map(|then| then.is_function())
+    let then = rquickjs::Atom::from_str(object.ctx().clone(), "then")?;
+    crate::marshal::unshared_get(object.ctx(), object, &then).map(|then| then.is_function())
 }
 
 /// What a script threw, as the JavaScript runtimes describe it: an object's
@@ -857,11 +897,11 @@ fn is_thenable(value: &Value<'_>) -> rquickjs::Result<bool> {
 fn describe_exception(exception: &Value<'_>) -> (Option<String>, String) {
     const NO_MESSAGE: &str = "callback threw";
     if let Some(object) = exception.as_object().filter(|_| !exception.is_function()) {
-        let name = object
-            .get::<_, Value>("name")
-            .ok()
-            .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()));
-        let message = match object.get::<_, Value>("message") {
+        let field = |key: &str| {
+            rquickjs::Atom::from_str(object.ctx().clone(), key).and_then(|atom| crate::marshal::unshared_get(object.ctx(), object, &atom))
+        };
+        let name = field("name").ok().and_then(|v| v.as_string().and_then(|s| s.to_string().ok()));
+        let message = match field("message") {
             Ok(message) if !message.is_undefined() && !message.is_null() => {
                 js_string(&message).unwrap_or_else(|| NO_MESSAGE.to_string())
             }

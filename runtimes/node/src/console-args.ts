@@ -1,14 +1,26 @@
 import { CrossingRefusal, MAX_CROSSING_DEPTH, TOO_DEEP_MESSAGE } from "./errors.js";
+import { isSharedPrototype, unsharedField } from "./hook-errors.js";
 
 const NAMED = ["name", "message", "stack"] as const;
 const MAX_LENGTH = Number.MAX_SAFE_INTEGER;
 
-const WRAPPED: Record<string, (value: object) => unknown> = {
-	"[object Number]": (value) => Number.prototype.valueOf.call(value),
-	"[object String]": (value) => String.prototype.valueOf.call(value),
-	"[object Boolean]": (value) => Boolean.prototype.valueOf.call(value),
-	"[object BigInt]": (value) => BigInt.prototype.valueOf.call(value),
-};
+const WRAPPED: ((value: object) => unknown)[] = [
+	(value) => Number.prototype.valueOf.call(value),
+	(value) => String.prototype.valueOf.call(value),
+	(value) => Boolean.prototype.valueOf.call(value),
+	(value) => BigInt.prototype.valueOf.call(value),
+];
+
+/**
+ * `String(fn)` for a script function, except that a conversion found on a shared prototype is
+ * passed over for the function's source text.
+ */
+function functionText(fn: object): string {
+	const convert = unsharedField(fn, Symbol.toPrimitive);
+	if (typeof convert === "function") return String(Reflect.apply(convert, fn, ["string"]));
+	const toString = unsharedField(fn, "toString");
+	return String(Reflect.apply(typeof toString === "function" ? toString : Function.prototype.toString, fn, []));
+}
 
 /**
  * Describes a thrown value the way a console line names it: `name: message` for an object with a
@@ -18,11 +30,12 @@ const WRAPPED: Record<string, (value: object) => unknown> = {
 export function describeThrown(thrown: unknown): string {
 	try {
 		if (thrown !== null && typeof thrown === "object") {
-			const { name, message } = thrown as { name?: unknown; message?: unknown };
+			const name = unsharedField(thrown, "name");
+			const message = unsharedField(thrown, "message");
 			const label = typeof name === "string" ? name : "Error";
 			return typeof message === "string" && message !== "" ? `${label}: ${message}` : label;
 		}
-		return String(thrown);
+		return typeof thrown === "function" ? functionText(thrown) : String(thrown);
 	} catch {
 		return "Error";
 	}
@@ -40,24 +53,19 @@ function isObject(value: unknown): value is object {
 function unwrap(value: object): unknown {
 	const proto = Object.getPrototypeOf(value);
 	if (proto === null || Array.isArray(value)) return value;
-	let tag: string;
-	try {
-		tag = Object.prototype.toString.call(value);
-	} catch {
-		return value;
+	for (const valueOf of WRAPPED) {
+		try {
+			return valueOf(value);
+		} catch {
+			continue;
+		}
 	}
-	const valueOf = WRAPPED[tag];
-	if (!valueOf) return value;
-	try {
-		return valueOf(value);
-	} catch {
-		return value;
-	}
+	return value;
 }
 
 function prepare(key: string, value: unknown): unknown {
 	if (value === null || (typeof value !== "object" && typeof value !== "function" && typeof value !== "bigint")) return value;
-	const toJSON = (value as { toJSON?: unknown }).toJSON;
+	const toJSON = typeof value === "bigint" ? (value as unknown as { toJSON?: unknown }).toJSON : unsharedField(value, "toJSON");
 	if (typeof toJSON === "function") {
 		let replaced: unknown;
 		try {
@@ -71,7 +79,7 @@ function prepare(key: string, value: unknown): unknown {
 }
 
 function findDescriptor(value: object, key: string): PropertyDescriptor | undefined {
-	for (let target: object | null = value; target !== null; target = Object.getPrototypeOf(target)) {
+	for (let target: object | null = value; target !== null && !isSharedPrototype(target); target = Object.getPrototypeOf(target)) {
 		const descriptor = Object.getOwnPropertyDescriptor(target, key);
 		if (descriptor !== undefined) return descriptor;
 	}
@@ -161,7 +169,7 @@ class ConsoleReader {
 		for (const name of NAMED) {
 			if (emitted.has(name)) continue;
 			try {
-				const value = (source as Record<string, unknown>)[name];
+				const value = unsharedField(source, name);
 				if (value === undefined) continue;
 				const item = prepare(name, value);
 				if (typeof item === "symbol") continue;
@@ -183,7 +191,7 @@ class ConsoleReader {
  */
 export function readConsoleArgument(value: unknown): unknown {
 	try {
-		if (typeof value === "function") return String(value);
+		if (typeof value === "function") return functionText(value);
 		if (typeof value === "symbol") return value.description === undefined ? Symbol() : Symbol(value.description);
 		if (!isObject(value)) return value;
 		const named = needsNamed(value);

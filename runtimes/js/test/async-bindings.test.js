@@ -172,3 +172,30 @@ describe("async bindings on the asynchronous sandbox", () => {
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	});
 });
+
+describe("async fires waiting on async bindings", () => {
+	const fireManifest = {
+		xript: "0.1",
+		name: "fire-wait-app",
+		bindings: { later: { async: true, params: [], returns: "string" } },
+		hooks: { tick: { description: "A tick." } },
+		events: [{ id: "ping", description: "A ping." }],
+	};
+
+	it("awaits a handler waiting on an async binding and gives up only on a promise that can never settle", async () => {
+		const errors = [];
+		const runtime = await asyncXript.createRuntime(fireManifest, {
+			hostBindings: { later: () => new Promise((resolve) => setTimeout(() => resolve("done"), 20)) },
+			onHookError: (error) => errors.push(error),
+		});
+		runtime.execute(
+			"hooks.tick(async function () { return await later(); }); " +
+				"hooks.tick(async function () { await later(); return new Promise(function () {}); }); " +
+				"events.on('ping', async function () { return 'p:' + await later(); });",
+		);
+		assert.deepEqual(await runtime.fireHookAsync("tick"), ["done", undefined]);
+		assert.deepEqual(errors.map((error) => [error.kind, error.name]), [["hook", "AsyncHandlerError"]]);
+		assert.deepEqual(await runtime.emitAsync("ping"), ["p:done"]);
+		runtime.dispose();
+	});
+});

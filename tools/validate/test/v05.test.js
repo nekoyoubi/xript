@@ -675,6 +675,12 @@ describe("CommonJS guardrail (wave 3)", () => {
 		assert.equal(detectCommonJs('const fs = require("fs");'), "require()");
 	});
 
+	it("does not flag a member call named require", () => {
+		for (const source of ['quest.require("a");', 'quest?.require("a");', 'quest. require("a");', 'quest\n\t.require("a");', '$require("a");']) {
+			assert.equal(detectCommonJs(source), null, source);
+		}
+	});
+
 	it("detects module.exports", () => {
 		assert.equal(detectCommonJs("module.exports = { foo };"), "module.exports");
 	});
@@ -689,6 +695,22 @@ describe("CommonJS guardrail (wave 3)", () => {
 
 	it("does not flag clean ESM source", () => {
 		assert.equal(detectCommonJs("export function transcribe() {}"), null);
+	});
+
+	it("agrees with every runtime on the mod-load corpus's entry sources", async () => {
+		const { readFile } = await import("node:fs/promises");
+		const corpus = JSON.parse(await readFile(join(__dirname, "../../../spec/mod-load-tests.json"), "utf8"));
+		for (const testCase of corpus.cases) {
+			const entry = testCase.mod.entry;
+			const scripts = entry === undefined ? [] : typeof entry === "string" ? [entry] : Array.isArray(entry) ? entry : [entry.script];
+			const sources = scripts.map((script) => testCase.sources?.[script]).filter((source) => typeof source === "string");
+			const flagged = sources.some((source) => detectCommonJs(source) !== null);
+			assert.equal(flagged, testCase.error === "commonjs-detected", testCase.name);
+		}
+	});
+
+	it("scans templates nested deeper than any call stack", () => {
+		assert.equal(detectCommonJs("`${".repeat(100000) + "require('fs')"), "require()");
 	});
 
 	it("raises a hard commonjs-detected error via validateEntrySource", () => {

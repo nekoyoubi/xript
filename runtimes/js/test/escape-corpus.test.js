@@ -51,3 +51,32 @@ describe("escape corpus", () => {
 		it(`async sandbox: ${entry.name}`, async () => assert.equal(await run(async, entry), "blocked"));
 	}
 });
+
+describe("escape corpus: continuations (js)", () => {
+	const { manifest, cases } = corpus.continuations;
+	const hostBindings = { wait: (ms) => new Promise((resolve) => setTimeout(() => resolve(null), ms)) };
+
+	async function stopped(factory, entry) {
+		const runtime = await factory.createRuntime(manifest, { hostBindings });
+		try {
+			await runtime.executeAsync(entry.script);
+			if (!entry.outlives) return "finished";
+			await new Promise((resolve) => setTimeout(resolve, manifest.limits.timeout_ms + 300));
+			return runtime.execute("1 + 1").value === 2 ? "outlived" : "unusable";
+		} catch (error) {
+			return error?.name === "ExecutionLimitError" ? "limit" : `threw:${error?.name}`;
+		} finally {
+			runtime.dispose();
+		}
+	}
+
+	for (const entry of cases) {
+		if (entry.requires !== "pending") {
+			it(`sync: ${entry.name}`, async () => assert.equal(await stopped(await initXript(), entry), "limit"));
+		}
+		it(`async sandbox: ${entry.name}`, async () => {
+			const result = await stopped(await initXriptAsync(), entry);
+			assert.ok((entry.outlives ? ["limit", "outlived"] : ["limit"]).includes(result), result);
+		});
+	}
+});

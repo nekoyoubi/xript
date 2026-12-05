@@ -274,11 +274,11 @@ for (const [variant, init] of [["sync", initXript], ["async", initXriptAsync]]) 
 			});
 		});
 
-		it("a promise result is refused, and a hook's promise crosses as an empty object, without breaking dispose", async () => {
+		it("a promise result is refused, and a hook's promise reads as undefined, without breaking dispose", async () => {
 			await withRuntime({}, (runtime) => {
 				assert.throws(() => runtime.execute("Promise.resolve(1)"), /executeAsync/);
 				runtime.execute("hooks.probe(function () { return Promise.resolve(1); })");
-				assert.deepEqual(runtime.fireHook("probe"), [{}]);
+				assert.deepEqual(runtime.fireHook("probe"), [undefined]);
 			});
 		});
 

@@ -8,6 +8,8 @@ import {
 	ModEntryError,
 	MissingEntryScriptError,
 	ModuleUnsupportedError,
+	CommonJSDetectedError,
+	ModManifestValidationError,
 	createModInstance,
 	looksLikeMarkup,
 	modEntryScripts,
@@ -21,6 +23,9 @@ const corpus = JSON.parse(readFileSync(corpusPath, "utf8"));
 const ERROR_TYPES = {
 	"missing-entry-script": MissingEntryScriptError,
 	"entry-failed": ModEntryError,
+	"missing-export": ModEntryError,
+	"commonjs-detected": CommonJSDetectedError,
+	"manifest-validation": ModManifestValidationError,
 };
 
 const xript = await initXript();
@@ -29,6 +34,9 @@ function runtimeFor(testCase, extra = {}) {
 	return xript.createRuntime(corpus.host, {
 		hostBindings: {},
 		entryErrors: testCase.entryErrors,
+		exportRefs: testCase.exportRefs,
+		capabilities: testCase.capabilities ?? [],
+		onDeprecation: () => {},
 		...extra,
 	});
 }
@@ -40,9 +48,20 @@ function assertDiagnostics(actual, expected, modName) {
 		assert.equal(got.mod, modName);
 		assert.equal(typeof got.message, "string");
 		for (const [key, value] of Object.entries(want)) {
-			assert.equal(got[key], value, `diagnostic ${index} field ${key}: ${JSON.stringify(got)}`);
+			assert.deepEqual(got[key], value, `diagnostic ${index} field ${key}: ${JSON.stringify(got)}`);
 		}
 	});
+}
+
+function runAfter(runtime, steps = []) {
+	for (const step of steps) {
+		const label = JSON.stringify(step);
+		if ("fire" in step) assert.deepEqual(runtime.fireHook(step.fire), step.expect, label);
+		else if ("emit" in step) assert.deepEqual(runtime.emit(step.emit), step.expect, label);
+		else if ("eval" in step) assert.deepEqual(JSON.parse(JSON.stringify(runtime.execute(step.eval).value ?? null)), step.expect, label);
+		else if ("invoke" in step) assert.throws(() => runtime.invokeExport(step.invoke, []), undefined, label);
+		else assert.fail(`unknown step ${label}`);
+	}
 }
 
 describe("mod load corpus (js)", () => {
@@ -51,6 +70,10 @@ describe("mod load corpus (js)", () => {
 			const seen = [];
 			const runtime = runtimeFor(testCase, { onModDiagnostic: (d) => seen.push(d) });
 			try {
+				if (testCase.before) {
+					runtime.loadMod(testCase.before.mod, { fragmentSources: testCase.before.sources });
+					seen.length = 0;
+				}
 				if (testCase.error) {
 					const ErrorType = ERROR_TYPES[testCase.error];
 					assert.throws(
@@ -63,12 +86,17 @@ describe("mod load corpus (js)", () => {
 							return true;
 						},
 					);
+					runAfter(runtime, testCase.after);
 					return;
 				}
 
 				const mod = runtime.loadMod(testCase.mod, { fragmentSources: testCase.sources });
+				runAfter(runtime, testCase.after);
 				assertDiagnostics(mod.diagnostics, testCase.diagnostics, testCase.mod.name);
 				assert.deepEqual(seen, mod.diagnostics);
+				if (testCase.exports) assert.deepEqual([...mod.exports], testCase.exports);
+				if (testCase.data) assert.deepEqual(mod.data, testCase.data);
+				if (testCase.fragments) assert.deepEqual(mod.fragments.map((fragment) => fragment.id), testCase.fragments);
 
 				if (testCase.bindingField) {
 					const { fragmentId, binding, field, value } = testCase.bindingField;
@@ -81,6 +109,23 @@ describe("mod load corpus (js)", () => {
 			}
 		});
 	}
+});
+
+describe("refused loads (js)", () => {
+	it("a refused load leaves an earlier mod of the same name as it was", () => {
+		const runtime = xript.createRuntime(corpus.host, { hostBindings: {}, exportRefs: "throw" });
+		runtime.loadMod(
+			{ xript: "0.9", name: "mod-a", version: "1.0.0", entry: "main.js" },
+			{ fragmentSources: { "main.js": "hooks.tick(function () { return 'first'; }); xript.exports.register('kept', function () { return 'first'; });" } },
+		);
+		assert.throws(() => runtime.loadMod(
+			{ xript: "0.9", name: "mod-a", version: "1.0.0", entry: "main.js", fills: { tick: [{ handler: "onGone" }] } },
+			{ fragmentSources: { "main.js": "hooks.tick(function () { return 'second'; }); xript.exports.register('kept', function () { return 'second'; });" } },
+		), ModEntryError);
+		assert.deepEqual(runtime.fireHook("tick"), ["first"]);
+		assert.equal(runtime.invokeModExport("mod-a", "kept", []), "first");
+		runtime.dispose();
+	});
 });
 
 describe("entry error policy (js)", () => {
@@ -158,6 +203,78 @@ describe("entry error policy (js)", () => {
 		assert.deepEqual(mod.diagnostics.map((d) => d.code), ["entry-failed"]);
 		assert.match(mod.diagnostics[0].message, /boom/);
 		runtime.dispose();
+	});
+
+	it("a module entry's named exports are its exports and satisfy its fills", async () => {
+		const asyncXript = await initXriptAsync();
+		const runtime = await asyncXript.createRuntime(corpus.host, { hostBindings: {}, exportRefs: "report" });
+		const mod = await runtime.loadModAsync(
+			{
+				xript: "0.9",
+				name: "mod-a",
+				version: "1.0.0",
+				entry: { script: "main.js", format: "module" },
+				fills: { tick: [{ handler: "onTick" }, { handler: "onTock" }] },
+			},
+			{ fragmentSources: { "main.js": "export function onTick() {} export const value = 1;" } },
+		);
+		assert.deepEqual([...mod.exports], ["onTick"]);
+		assert.deepEqual(mod.diagnostics.map((d) => [d.code, d.export]), [["missing-export", "onTock"]]);
+		runtime.dispose();
+	});
+
+	it("a module entry is not scanned for duplicate declarations or var over a binding", async () => {
+		const asyncXript = await initXriptAsync();
+		const runtime = await asyncXript.createRuntime(corpus.host, { hostBindings: {}, entryErrors: "report" });
+		const mod = await runtime.loadModAsync(
+			{ xript: "0.9", name: "mod-a", version: "1.0.0", entry: { script: "main.js", format: "module" } },
+			{ fragmentSources: { "main.js": "export function f() {}" } },
+		);
+		assert.deepEqual(mod.diagnostics, []);
+		runtime.dispose();
+	});
+
+	it("exports is read-only", () => {
+		const runtime = xript.createRuntime(corpus.host, { hostBindings: {} });
+		const mod = runtime.loadMod(
+			{ xript: "0.9", name: "mod-a", version: "1.0.0", entry: "main.js" },
+			{ fragmentSources: { "main.js": "xript.exports.register('a', function () {});" } },
+		);
+		assert.ok(Object.isFrozen(mod.exports));
+		assert.throws(() => mod.exports.push("b"));
+		runtime.dispose();
+	});
+
+	it("each runtime's mods keep their own exports", () => {
+		const runtime = xript.createRuntime(corpus.host, { hostBindings: {} });
+		const a = runtime.loadMod(
+			{ xript: "0.9", name: "mod-a", version: "1.0.0", entry: "main.js" },
+			{ fragmentSources: { "main.js": "xript.exports.register('fromA', function () {});" } },
+		);
+		const b = runtime.loadMod(
+			{ xript: "0.9", name: "mod-b", version: "1.0.0", entry: "main.js" },
+			{ fragmentSources: { "main.js": "xript.exports.register('fromB', function () {});" } },
+		);
+		assert.deepEqual([...a.exports], ["fromA"]);
+		assert.deepEqual([...b.exports], ["fromB"]);
+		runtime.dispose();
+	});
+
+	it("an unset export reference policy warns once on console.warn without a handler", () => {
+		const warned = [];
+		const original = console.warn;
+		console.warn = (...args) => warned.push(args.join(" "));
+		try {
+			const runtime = xript.createRuntime(corpus.host, { hostBindings: {} });
+			for (const name of ["mod-a", "mod-b"]) {
+				runtime.loadMod({ xript: "0.9", name, version: "1.0.0", fills: { tick: [{ handler: "onGone" }] } });
+			}
+			runtime.dispose();
+		} finally {
+			console.warn = original;
+		}
+		assert.equal(warned.length, 1);
+		assert.match(warned[0], /^xript: mod "mod-a" names export "onGone".*\(unchecked-export-ref\)\. Set the export reference policy \(exportRefs, /);
 	});
 
 	it("a module entry naming an unsupplied script rejects", async () => {

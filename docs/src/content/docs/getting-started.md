@@ -36,7 +36,7 @@ Create a `manifest.json` describing what your application exposes to scripts. St
 
 ```json
 {
-  "$schema": "https://xript.dev/schema/manifest/v0.9.json",
+  "$schema": "https://xript.dev/schema/manifest/v0.11.json",
   "xript": "0.9",
   "name": "my-app",
   "version": "1.0.0",

@@ -53,7 +53,7 @@ const runtime = await xript.createRuntime(manifest, {
 |--------|------|---------|-------------|
 | `hostBindings` | `HostBindings` | (required) | Map of binding names to host functions |
 | `capabilities` | `string[]` | `[]` | List of capabilities granted to this script |
-| `console` | `ConsoleHandler` | no-op functions | Console output routing (`log`/`info`/`warn`/`error`/`debug`/`trace`, or a single `onLog(severity, ...args)`) |
+| `console` | `ConsoleHandler` | no-op functions | Console output routing (`log`/`info`/`warn`/`error`/`debug`/`trace`, or a single `onLog(severity, ...args)`); also receives the runtime's crossing notices at warn severity, one per crossing site, when a value crosses the boundary as less than it was |
 | `audit` | `(event: AuditEvent) => void` | none | Fire-and-forget capability-decision channel with `{ binding, capability, at, decision, mod, hook }` |
 | `hardLimits` | `HardLimits` | manifest `limits` | Host-side `timeout_ms` / `memory_mb` / `max_stack_depth` caps, applied on top of the manifest's `limits` |
 | `cancellation` | `CancellationToken` | none | Cooperative cancellation token; cancelling interrupts in-flight execution and surfaces a `CancellationError` |
@@ -62,6 +62,7 @@ const runtime = await xript.createRuntime(manifest, {
 | `validateInput` | `CommandInputValidator` | none | Opt-in argument checking at command invoke; the runtime bundles no JSON Schema validator, so a host that wants full `input` validation passes its own predicate |
 | `debug` | `DebugOptions` | none | Enables the DAP-shaped debug session reachable via `debugExecute` / `debugSession` |
 | `hostEvents` | `boolean` | `false` | Host events mode: the manifest's top-level `events` binding is the script-visible `events` in place of the built-in bus. See [A host's own event bus](#a-hosts-own-event-bus) |
+| `countHostTime` | `boolean` | `true` | `false` stops charging host time (sync binding calls, parking on async bindings in the async sandbox) to `timeout_ms`. See [Host time](/spec/execution/#host-time) |
 
 ### Host Bindings
 
@@ -178,6 +179,17 @@ const results = runtime.fireHook("onTurnStart", { phase: "before", data: { turn:
 
 Standalone manifest `hooks` are deprecated in favor of event-typed slots (a slot whose `accepts` is the event-handler kind), but host-side firing through `fireHook` is unchanged.
 
+A handler that throws contributes `undefined` and the rest still run. So does a handler that returns a promise, since a synchronous fire cannot await it; `runtime.fireHookAsync(hookName, options?)` runs the same handlers and awaits each promise before reading it. Events follow the same rule: `runtime.emit(id, payload?)` reads an `events` subscriber's promise as `undefined`, and `runtime.emitAsync(id, payload?)` awaits it. To hear why a handler contributed `undefined`, pass `onHookError` to `createRuntime`. It is called once for each hook handler, hook fill, `events` subscriber, or fragment lifecycle handler that threw (or, for a promise a synchronous fire could not read, with the name `AsyncHandlerError`):
+
+```javascript
+const runtime = xript.createRuntime(manifest, {
+  hostBindings,
+  onHookError: (e) => console.warn(`[${e.mod ?? "host"}] ${e.kind} ${e.id}: ${e.name}: ${e.message}`),
+});
+```
+
+`onUnhandledRejection` is accepted but never called here: the QuickJS-WASM build has no promise rejection tracker, so the runtime cannot tell a rejection nobody handled from one handled later. Setting it warns once at creation. See [Hooks](/spec/hooks#unhandled-rejections).
+
 ## Resolving Slots and Roles
 
 When mods fill host-declared slots, the host pulls the contributions back out by slot id:
@@ -226,7 +238,7 @@ const runtime = xript.createRuntime(manifest, {
 });
 ```
 
-That binding is then the `events` mods see, in place of the built-in bus, and it behaves like every other binding: capability-gated, called with the caller's identity, and sealed once the runtime is built, so no mod can replace or delete it or its members. Construction throws a `HostEventsError` when the manifest declares no top-level `events` binding. A manifest `events` catalogue is allowed beside it; it documents the host's events and is wired to no script-visible bus. No script can subscribe to the built-in bus in this mode, so `runtime.emit`, `runtime.declareEvent`, and `runtime.cancelOwned` throw a `HostEventsError` too; the host emits on its own bus. Hooks are untouched. See [Event Delivery](/spec/hooks/#a-hosts-own-bus).
+That binding is then the `events` mods see, in place of the built-in bus, and it behaves like every other binding: capability-gated, called with the caller's identity, and sealed once the runtime is built, so no mod can replace or delete it or its members. Construction throws a `HostEventsError` when the manifest declares no top-level `events` binding. A manifest `events` catalogue is allowed beside it; it documents the host's events and is wired to no script-visible bus. No script can subscribe to the built-in bus in this mode, so `runtime.emit`, `runtime.emitAsync`, `runtime.declareEvent`, and `runtime.cancelOwned` throw a `HostEventsError` too (`emitAsync` by rejecting); the host emits on its own bus. Hooks are untouched. See [Event Delivery](/spec/hooks/#a-hosts-own-bus).
 
 ## Cleanup
 
@@ -324,7 +336,7 @@ import { InvokeError } from "@xriptjs/runtime";
 
 The sandbox provides a restricted JavaScript environment powered by QuickJS compiled to WebAssembly:
 
-**Available:** `Math`, `JSON`, `Date`, `Number`, `String`, `Boolean`, `Array`, `Object`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `Symbol`, `Proxy`, `Reflect`, typed arrays, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, and all standard error constructors.
+**Available:** `Math`, `JSON`, `Date`, `Number`, `String`, `Boolean`, `Array`, `Object`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `Symbol`, `Proxy`, `Reflect`, typed arrays, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `queueMicrotask`, and all standard error constructors. The full list, the same on every runtime, is in [Built-in Globals](/spec/bindings/#the-globals-a-sandbox-promises).
 
 **Blocked:** `eval`, `new Function`, `process`, `require`, `import`, `fetch`, `setTimeout`, `setInterval`, `Buffer`, `__dirname`, `__filename`, and all Node.js-specific globals.
 
@@ -401,6 +413,8 @@ const runtime = xript.createRuntime(manifest, {
   onModDiagnostic: (d) => console.warn(`[${d.mod}] ${d.code}: ${d.message}`),
 });
 ```
+
+`mod.exports` lists the names the mod registered once its entry ran, read-only. To have a typo in a fill's handler fail the load instead of every later call, pass `exportRefs`: `"throw"` refuses a mod whose fragment handler, hook fill, or command fill names an export its entry never registered (a `ModEntryError` naming each one), and `"report"` loads it with one `missing-export` diagnostic per dangling reference. Left unset, the first dangling reference raises `unchecked-export-ref` on `onDeprecation`. A classic entry that declares the same top-level function twice loads with a `duplicate-declaration` warning naming the lines, and a top-level `var` that assigns over a host binding is refused as a `ModEntryError`. See [Export references](/spec/mod-manifest/#export-references).
 
 Mods authored as ES modules (`entry.format: "module"`) must be loaded with the async variant, which runs on the asyncified sandbox:
 

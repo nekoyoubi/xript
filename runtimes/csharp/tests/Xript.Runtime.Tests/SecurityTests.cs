@@ -11,8 +11,8 @@ public class SecurityTests
     {
         using var rt = XriptRuntime.Create(TestManifests.Minimal);
 
-        var result = rt.Execute("typeof eval");
-        Assert.Equal("undefined", result.Value.GetString());
+        var result = rt.Execute("try { eval('1 + 1'); 'evaluated'; } catch (e) { e.name; }");
+        Assert.Equal("TypeError", result.Value.GetString());
     }
 
     [Fact]
@@ -58,7 +58,7 @@ public class SecurityTests
         });
 
         var result = rt.Execute("""
-            try { player.hack = function() {}; 'modified' } catch(e) { 'blocked' }
+            try { player.hack = function() {}; } catch(e) {} typeof player.hack === 'undefined' ? 'blocked' : 'modified'
             """);
         Assert.Equal("blocked", result.Value.GetString());
     }
@@ -79,7 +79,7 @@ public class SecurityTests
         });
 
         var result = rt.Execute("""
-            try { delete player.getName; 'deleted' } catch(e) { 'blocked' }
+            try { delete player.getName; } catch(e) {} typeof player.getName === 'function' ? 'blocked' : 'deleted'
             """);
         Assert.Equal("blocked", result.Value.GetString());
     }

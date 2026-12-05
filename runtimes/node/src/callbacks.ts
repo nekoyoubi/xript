@@ -1,5 +1,6 @@
 import { CallbackError, CrossingRefusal, MAX_CROSSING_DEPTH, TOO_DEEP_MESSAGE } from "./errors.js";
 import type { CallerContext } from "./caller-context.js";
+import { isSharedPrototype, unsharedField } from "./hook-errors.js";
 import type { DeclaredTypes, RetainedCallback, RetainedRegistry, RetainPositions } from "./retained.js";
 
 /** A parameter the manifest declares as a function, checked before the host runs. */
@@ -70,8 +71,26 @@ export interface CallbackTracker {
 	scopes: CallbackScope[];
 	/** Re-creates a host value in the sandbox realm before a callback receives it. */
 	toContext?: (value: unknown) => unknown;
+	/**
+	 * Called as an async binding's promise settles, before the script's continuation is queued,
+	 * so the sandbox can run that continuation under a budget of its own.
+	 */
+	settled?: () => void;
+	/** Async binding calls whose host promise has not settled yet. */
+	hostWork?: number;
+	/** How many async binding calls have settled, so a wait can tell one settled while it looked away. */
+	hostSettled?: number;
+	/** Called each time the last outstanding async binding call settles. */
+	idle?: Set<() => void>;
+	/** Re-creates a binding's answer in the sandbox realm, reporting what it lost on the way. */
+	toContextAnswer?: (value: unknown, binding: string) => unknown;
 	/** Copies a callback's return value out of the sandbox realm for the host. */
-	toHost?: (value: unknown) => unknown;
+	toHost?: (value: unknown, binding: string) => unknown;
+	/**
+	 * Copies one of a binding call's arguments out of the sandbox realm for the host, handing
+	 * each script function inside it, with its path, to `onFunction` for a stand-in.
+	 */
+	readArgument?: (value: unknown, index: number, binding: string, onFunction: (fn: ScriptFunction, path: (string | number)[]) => unknown) => unknown;
 	retained?: RetainedRegistry;
 	caller?: CallerContext;
 	/** The manifest's declared types, which retain positions are found through. */
@@ -101,14 +120,68 @@ export type HostCallback = ((...args: unknown[]) => unknown) & { retain(): Retai
 
 export function isThenable(value: unknown): boolean {
 	if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
-	return typeof (value as { then?: unknown }).then === "function";
+	return typeof unsharedField(value, "then") === "function";
 }
 
 /** The name and message of a value a script threw. */
 export function describeThrown(e: unknown): { name?: string; message?: string } {
-	return e !== null && typeof e === "object"
-		? { name: (e as { name?: string }).name, message: (e as { message?: string }).message }
-		: { message: String(e) };
+	if (e === null || (typeof e !== "object" && typeof e !== "function")) return { message: String(e) };
+	const record = thrownRecord(e);
+	return { name: record.name as string | undefined, message: record.message as string | undefined };
+}
+
+const THROWN_FIELDS = ["name", "message", "stack", "export", "binding"];
+
+function isScalar(value: unknown): value is string | number | boolean {
+	return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+}
+
+/** A thrown object's field as a data property, own or inherited, read without running any getter. */
+export function thrownField(e: unknown, key: string): unknown {
+	if (e === null || (typeof e !== "object" && typeof e !== "function")) return undefined;
+	try {
+		return dataValue(e, key);
+	} catch {
+		return undefined;
+	}
+}
+
+function dataValue(value: object, key: string): unknown {
+	for (let target: object | null = value; target !== null && !isSharedPrototype(target); target = Object.getPrototypeOf(target)) {
+		const descriptor = Object.getOwnPropertyDescriptor(target, key);
+		if (descriptor !== undefined) return "value" in descriptor ? descriptor.value : undefined;
+	}
+	return undefined;
+}
+
+/**
+ * The fields of a thrown object the host reads, taken from its data properties only, own or
+ * inherited, so no getter, setter, `toString`, or `toJSON` a script defined runs: its own
+ * enumerable scalar fields, then `name`, `message`, `stack`, `export`, and `binding`.
+ */
+export function thrownRecord(e: object): Record<string, string | number | boolean> {
+	const record: Record<string, string | number | boolean> = {};
+	try {
+		for (const key of Object.keys(e)) {
+			const own = Object.getOwnPropertyDescriptor(e, key);
+			if (own && "value" in own && isScalar(own.value)) record[key] = own.value;
+		}
+		for (const key of THROWN_FIELDS) {
+			if (key in record) continue;
+			const field = dataValue(e, key);
+			if (isScalar(field)) record[key] = field;
+		}
+	} catch {
+		// an unreadable thrown value is described by what was read before it failed
+	}
+	return record;
+}
+
+/** The message a host error carries for a value a script threw, read without running script code. */
+export function thrownMessage(e: unknown): string {
+	if (e === null || (typeof e !== "object" && typeof e !== "function")) return String(e);
+	const message = thrownRecord(e).message;
+	return message === undefined || message === "" ? "[object Object]" : String(message);
 }
 
 type ScriptFunction = (...args: unknown[]) => unknown;
@@ -134,13 +207,17 @@ export class CallbackScope {
 	) {}
 
 	/**
-	 * Swaps every script function in the arguments for a proxy. Each property is read once; a
-	 * getter that throws ends the call with its own error, and a value nested past
-	 * `MAX_CROSSING_DEPTH` is refused with a `CrossingRefusal`.
+	 * Copies the arguments out of the sandbox as plain data, swapping every script function in
+	 * them for a proxy. Each property is read once; a getter that throws ends the call with its
+	 * own error, and a value nested past `MAX_CROSSING_DEPTH` is refused with a `CrossingRefusal`.
 	 */
 	wrapArgs(args: unknown[]): unknown[] {
-		const seen = new Set<object>();
-		return args.map((arg, index) => this.wrap(arg, seen, [index]));
+		const read = this.tracker.readArgument;
+		if (!read) {
+			const seen = new Set<object>();
+			return args.map((arg, index) => this.wrap(arg, seen, [index]));
+		}
+		return args.map((arg, index) => read(arg, index, this.binding, (fn, path) => this.proxy(fn, this.retainable(path))));
 	}
 
 	private wrap(value: unknown, seen: Set<object>, path: (string | number)[]): unknown {
@@ -210,6 +287,12 @@ export class CallbackScope {
 		return toContext ? toContext(value) : value;
 	}
 
+	/** `cross` for the binding's own answer, which reports what the answer lost on the way in. */
+	crossAnswer(value: unknown): unknown {
+		const toContextAnswer = this.tracker.toContextAnswer;
+		return toContextAnswer ? toContextAnswer(value, this.binding) : this.cross(value);
+	}
+
 	/**
 	 * Runs a script function inside this binding call, on the calling script's budget. A throw
 	 * is remembered so a host that lets it escape rethrows the script's own error.
@@ -230,7 +313,7 @@ export class CallbackScope {
 		let crossed: unknown;
 		try {
 			thenable = isThenable(result);
-			crossed = thenable || !this.tracker.toHost ? result : this.tracker.toHost(result);
+			crossed = thenable || !this.tracker.toHost ? result : this.tracker.toHost(result, binding);
 		} catch (e) {
 			if (e instanceof CrossingRefusal) throw e;
 			const error = new CallbackError(binding, "threw", describeThrown(e));

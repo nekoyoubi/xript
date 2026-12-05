@@ -85,9 +85,17 @@ fn run_case(corpus: &Value, case: &Value, mode: RuntimeMode, debug: bool) -> Res
                 return Err(format!("{step}: got {} ops", ops.len()));
             }
         } else if let Some(export) = step["invoke"].as_str() {
-            let value = rt
-                .invoke_mod_export(step["mod"].as_str().unwrap(), export, &[])
-                .map_err(|e| format!("{step}: {e}"))?;
+            let outcome = match step["mod"].as_str() {
+                Some(owner) => rt.invoke_mod_export(owner, export, &[]),
+                None => rt.invoke_export(export, &[]),
+            };
+            if let Some(expected) = step["throws"].as_str() {
+                match outcome {
+                    Err(e) if e.to_string().contains(expected) => continue,
+                    other => return Err(format!("{step}: got {other:?}")),
+                }
+            }
+            let value = outcome.map_err(|e| format!("{step}: {e}"))?;
             if let Some(expected) = step.get("logs") {
                 let got = lines.lock().unwrap().clone();
                 if json!(got) != *expected {
@@ -101,7 +109,35 @@ fn run_case(corpus: &Value, case: &Value, mode: RuntimeMode, debug: bool) -> Res
             if Value::Array(results.clone()) != step["expected"] {
                 return Err(format!("{step}: got {results:?}"));
             }
+        } else if let Some(hook) = step["fireAsync"].as_str() {
+            let results = pollster::block_on(rt.fire_hook_async(hook, &[step["data"].clone()])).map_err(|e| format!("{step}: {e}"))?;
+            if Value::Array(results.clone()) != step["expected"] {
+                return Err(format!("{step}: got {results:?}"));
+            }
+        } else if let Some(export) = step["invokeAsync"].as_str() {
+            let owner = step["mod"].as_str().unwrap();
+            let value = pollster::block_on(rt.invoke_mod_export_async(owner, export, &[])).map_err(|e| format!("{step}: {e}"))?;
+            if value != step["expected"] {
+                return Err(format!("{step}: got {value}"));
+            }
+        } else if let Some(event) = step["emitAsync"].as_str() {
+            let results = pollster::block_on(rt.emit_async(event, &[step["payload"].clone()])).map_err(|e| format!("{step}: {e}"))?;
+            if Value::Array(results.clone()) != step["expected"] {
+                return Err(format!("{step}: got {results:?}"));
+            }
+        } else if let Some(source) = step["executeAsync"].as_str() {
+            let value = pollster::block_on(rt.execute_async(source)).map_err(|e| format!("{step}: {e}"))?.value;
+            if value != step["expected"] {
+                return Err(format!("{step}: got {value}"));
+            }
         } else if let Some(source) = step["execute"].as_str() {
+            if let Some(expected) = step["throws"].as_str() {
+                match rt.execute(source) {
+                    Err(e) if e.to_string().contains(expected) => continue,
+                    Err(e) => return Err(format!("{step}: got error {e}")),
+                    Ok(result) => return Err(format!("{step}: got {}", result.value)),
+                }
+            }
             let value = rt.execute(source).map_err(|e| format!("{step}: {e}"))?.value;
             if value != step["expected"] {
                 return Err(format!("{step}: got {value}"));

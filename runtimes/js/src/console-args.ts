@@ -1,5 +1,5 @@
 import type { QuickJSAsyncContext, QuickJSContext, QuickJSHandle } from "quickjs-emscripten-core";
-import { readFromQuickJS } from "./crossing.js";
+import { readFromQuickJS, readThrown } from "./crossing.js";
 
 type Context = QuickJSContext | QuickJSAsyncContext;
 
@@ -29,7 +29,33 @@ export function unreadable(thrown: unknown): string {
 	return `[unreadable: ${describeThrown(thrown)}]`;
 }
 
-const FUNCTION_TEXT_SOURCE = "(function () { var text = String; return function (fn) { return text(fn); }; })()";
+/**
+ * `String(fn)` for a script function, except that a conversion found on `Object.prototype` or the
+ * function prototype, which every script shares, is passed over for the function's source text.
+ */
+const FUNCTION_TEXT_SOURCE = `(function () {
+	var text = String;
+	var apply = Reflect.apply;
+	var describe = Object.getOwnPropertyDescriptor;
+	var protoOf = Object.getPrototypeOf;
+	var reflectGet = Reflect.get;
+	var objectProto = Object.prototype;
+	var functionProto = protoOf(function () {});
+	var sourceText = functionProto.toString;
+	var toPrimitiveKey = Symbol.toPrimitive;
+	function unshared(fn, key) {
+		for (var target = fn; target !== null && target !== functionProto && target !== objectProto; target = protoOf(target)) {
+			if (describe(target, key) !== undefined) return reflectGet(target, key, fn);
+		}
+		return undefined;
+	}
+	return function (fn) {
+		var convert = unshared(fn, toPrimitiveKey);
+		if (typeof convert === "function") return text(apply(convert, fn, ["string"]));
+		convert = unshared(fn, "toString");
+		return text(apply(typeof convert === "function" ? convert : sourceText, fn, []));
+	};
+})()`;
 
 const functionTextByContext = new WeakMap<Context, QuickJSHandle>();
 
@@ -48,7 +74,7 @@ export function releaseConsoleSupport(context: Context): void {
 
 function dumpThrown(context: Context, error: QuickJSHandle): unknown {
 	try {
-		return context.dump(error);
+		return readThrown(context, error);
 	} catch {
 		return undefined;
 	}

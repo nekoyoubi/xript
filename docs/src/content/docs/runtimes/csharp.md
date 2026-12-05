@@ -73,7 +73,7 @@ using var runtime = XriptRuntime.CreateFromValue(doc, new RuntimeOptions
 |----------|------|-------------|
 | `HostBindings` | `HostBindings` | Map of binding names to host functions |
 | `Capabilities` | `List<string>` | List of capabilities granted to this script |
-| `Console` | `ConsoleHandler` | Console output routing (`Log`, `Warn`, `Error`, plus optional `Info`/`Debug`/`Trace` and a unified `OnLog`) |
+| `Console` | `ConsoleHandler` | Console output routing (`Log`, `Warn`, `Error`, plus optional `Info`/`Debug`/`Trace` and a unified `OnLog`); also receives the runtime's crossing notices at warn severity, one per crossing site, when a value crosses the boundary as less than it was |
 | `Cancellation` | `CancellationToken` | Cooperatively interrupts in-flight execution; surfaces an `ExecutionCancelledException` distinct from a timeout |
 | `Audit` | `Action<AuditEvent>?` | Fire-and-forget capability-decision channel (`{ Binding, Capability, AtMs, Decision, Mod, Hook }`) |
 | `HardLimits` | `ExecutionLimits?` | Host-enforced ceiling on `timeout_ms`, `memory_mb`, and `max_stack_depth` (the manifest's `limits` cannot exceed it) |
@@ -81,6 +81,7 @@ using var runtime = XriptRuntime.CreateFromValue(doc, new RuntimeOptions
 | `CommandPreferences` | `IReadOnlyDictionary<string, string>` | Per-command or per-slot mod preference used by `ResolveCommand` |
 | `Debug` | `DebugOptions?` | Enables the DAP-shaped debug session (breakpoints, stepping, scope inspection) |
 | `HostEvents` | `bool` | Host events mode: the manifest's top-level `events` binding is the script-visible `events` in place of the built-in bus. See [A host's own event bus](#a-hosts-own-event-bus) |
+| `CountHostTime` | `bool` | `false` stops charging host binding time to `timeout_ms`; `true`, the default, keeps wall-clock budgets. See [Host time](/spec/execution/#host-time) |
 
 ### Host Bindings
 
@@ -207,6 +208,21 @@ var data = JsonDocument.Parse("""{"x": 10}""").RootElement;
 var results = runtime.FireHook("onInit", new FireHookOptions { Data = data });
 ```
 
+A handler that throws contributes `undefined` and the rest still run. A handler that returns a promise is settled before it is read, since `FireHook` drains the job queue first; a promise that rejects contributes `undefined`. `FireHookAsync` takes the same arguments and returns a `Task<JsonElement[]>`. `Emit` settles an `events` subscriber's promise the same way, and `EmitAsync` is its task form.
+
+Two opt-in sinks let a host hear what the sandbox would otherwise swallow:
+
+```csharp
+var runtime = XriptRuntime.Create(manifestJson, new RuntimeOptions
+{
+    HostBindings = bindings,
+    OnHookError = e => Console.Error.WriteLine($"[{e.Mod ?? "host"}] {e.Kind} {e.Id}: {e.Name}: {e.Message}"),
+    OnUnhandledRejection = r => Console.Error.WriteLine($"unhandled rejection: {r.Name}: {r.Message}"),
+});
+```
+
+`OnHookError` is called once for each hook handler, hook fill, `events` subscriber, or fragment lifecycle handler that threw. `OnUnhandledRejection` is called for each sandbox promise that rejected and still had no handler when the host call ended, with the mod that was running when it rejected. See [Hooks](/spec/hooks#handler-errors).
+
 ## A host's own event bus
 
 A host that already runs an event bus, with its own catalogue and answer shapes, declares it as a top-level binding named `events` and sets `HostEvents`:
@@ -219,7 +235,7 @@ using var runtime = XriptRuntime.Create(manifestJson, new RuntimeOptions
 });
 ```
 
-That binding is then the `events` mods see, in place of the built-in bus, and it behaves like every other binding: capability-gated, called with the caller's identity, and sealed once the runtime is built, so no mod can replace or delete it or its members. Construction throws a `HostEventsException` when the manifest declares no top-level `events` binding. A manifest `events` catalogue is allowed beside it; it documents the host's events and is wired to no script-visible bus. No script can subscribe to the built-in bus in this mode, so `Emit`, `DeclareEvent`, and `CancelOwned` throw a `HostEventsException` too; the host emits on its own bus. Hooks are untouched. See [Event Delivery](/spec/hooks/#a-hosts-own-bus).
+That binding is then the `events` mods see, in place of the built-in bus, and it behaves like every other binding: capability-gated, called with the caller's identity, and sealed once the runtime is built, so no mod can replace or delete it or its members. Construction throws a `HostEventsException` when the manifest declares no top-level `events` binding. A manifest `events` catalogue is allowed beside it; it documents the host's events and is wired to no script-visible bus. No script can subscribe to the built-in bus in this mode, so `Emit`, `EmitAsync`, `DeclareEvent`, and `CancelOwned` throw a `HostEventsException` too; the host emits on its own bus. Hooks are untouched. See [Event Delivery](/spec/hooks/#a-hosts-own-bus).
 
 ## Loading Mods
 
@@ -264,6 +280,8 @@ var modInstance = runtime.LoadMod(modManifestJson, sources);
 ```
 
 The same dictionary carries every entry script the mod's `entry` names (`ModEntry.Scripts(mod.Entry)` lists them). A script missing from it throws `MissingEntryScriptException` before any script runs, and an entry that throws while loading throws `ModEntryException`. Setting `RuntimeOptions.EntryErrors = EntryErrorPolicy.Report` loads such a mod anyway and records the failure on `ModInstance.Diagnostics`; every load-time finding (including warnings like markup in a non-inline `source`) also reaches the optional `RuntimeOptions.OnModDiagnostic` callback.
+
+`ModInstance.Exports` lists the names the mod registered once its entry ran. To have a typo in a fill's handler fail the load instead of every later call, set `RuntimeOptions.ExportRefs`: `ExportRefPolicy.Throw` refuses a mod whose fragment handler, hook fill, or command fill names an export its entry never registered (a `ModEntryException` naming each one), and `ExportRefPolicy.Report` loads it with one `missing-export` diagnostic per dangling reference. Left `null`, the first dangling reference raises `unchecked-export-ref` on `OnDeprecation`. A classic entry that declares the same top-level function twice loads with a `duplicate-declaration` warning naming the lines, and a top-level `var` that assigns over a host binding is refused as a `ModEntryException`. See [Export references](/spec/mod-manifest/#export-references).
 
 `ModInstance` exposes:
 
@@ -500,11 +518,13 @@ A fragment fill's DOM event-handler array is `handlers` (entries are `{ selector
 
 The sandbox provides a restricted JavaScript environment powered by Jint (pure C# JS interpreter):
 
-**Available:** `Math`, `JSON`, `Date`, `Number`, `String`, `Boolean`, `Array`, `Object`, `Map`, `Set`, `RegExp`, `Symbol`, `Proxy`, `Reflect`, typed arrays, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, and standard error constructors.
+**Available:** `Math`, `JSON`, `Date`, `Number`, `String`, `Boolean`, `Array`, `Object`, `Map`, `Set`, `RegExp`, `Symbol`, `Proxy`, `Reflect`, typed arrays, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `queueMicrotask`, and standard error constructors. The full list, the same on every runtime, is in [Built-in Globals](/spec/bindings/#the-globals-a-sandbox-promises).
 
-**Blocked:** `eval`, `new Function`, `process`, `require`, `import`, `fetch`, `setTimeout`, `setInterval`, and all Node.js/browser-specific globals.
+**Blocked:** `eval`, `new Function`, `process`, `require`, `import`, `fetch`, `setTimeout`, `setInterval`, `ShadowRealm`, and all Node.js/browser-specific globals.
 
 **Frozen namespaces:** Namespace objects are frozen with `Object.freeze`. Scripts cannot add, remove, or reassign namespace members.
+
+**Script mode:** A classic mod entry and `Execute` code run in sloppy mode, as in every other runtime; a module entry is strict. A write to a frozen namespace is dropped rather than thrown, and a top-level `var` over a binding root is refused at load.
 
 **Execution limits:** The `timeout_ms` field in the manifest's `limits` section controls how long a script can run (default 5000ms). The `memory_mb` field controls maximum heap size (best-effort). The `max_stack_depth` field controls the maximum recursion depth.
 
@@ -521,6 +541,9 @@ public sealed class XriptRuntime : IDisposable
     public ExecutionResult Execute(string code);
     public ExecutionResult Execute(string code, string source);
     public JsonElement[] FireHook(string hookName, FireHookOptions? options = null);
+    public Task<JsonElement[]> FireHookAsync(string hookName, FireHookOptions? options = null);
+    public JsonElement[] Emit(string eventId, FireHookOptions? options = null);
+    public Task<JsonElement[]> EmitAsync(string eventId, FireHookOptions? options = null);
     public FragmentOp[] FireFragmentHook(string fragmentId, string lifecycle, Dictionary<string, object?>? bindings = null);
     public JsonElement InvokeExport(string name, JsonElement[] args);
     public ModInstance LoadMod(string modManifestJson, Dictionary<string, string>? fragmentSources = null);
@@ -541,6 +564,9 @@ public class ConsoleHandler { /* Log, Warn, Error, Info?, Debug?, Trace?, OnLog?
 public class RuntimeOptions { /* HostBindings, Capabilities, Console, Cancellation, Audit, HardLimits, RolePreferences, Debug */ }
 public record ExecutionResult(JsonElement Value, double DurationMs);
 public record FireHookOptions { /* Phase?, Data? */ }
+public enum HookErrorKind { Hook, Event, Fragment }
+public sealed record HookError(HookErrorKind Kind, string Id, string? Phase, string? Mod, string Name, string Message, string? Stack);
+public sealed record UnhandledRejection(string? Mod, string Name, string Message, string? Stack);
 public enum AuditDecision { Invoke, Denied }
 public record AuditEvent(string Binding, string? Capability, double AtMs, AuditDecision Decision = AuditDecision.Invoke, string? Mod = null, string? Hook = null);
 public record ExecutionLimits { /* TimeoutMs?, MemoryMb?, MaxStackDepth? */ }

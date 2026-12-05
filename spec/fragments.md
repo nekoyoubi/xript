@@ -337,6 +337,8 @@ Fragments have five lifecycle events, consistent with xript's existing hook voca
 
 The host fires lifecycle events via the runtime. Mods register handlers through the sandbox fragment API.
 
+A lifecycle handler that throws stops only itself: the operations it queued before throwing are kept, and the handlers after it still run. The failure reaches the host's handler-failure sink (`onHookError`, `on_hook_error`, `OnHookError`) with `kind` `fragment`, the fragment id as `id`, the lifecycle as `phase`, and the mod that registered the handler as `mod`. See [hooks.md](./hooks.md#handler-errors) and `spec/hook-error-tests.json`.
+
 ## Sandbox Fragment API
 
 For logic beyond `data-bind`, `data-if`, and `data-each`, mods use the sandbox fragment API. This provides imperative fragment manipulation from within the sandboxed script.
@@ -393,12 +395,14 @@ The ops above have a host-side meaning too: the applier that turns them into DOM
 ### Lifecycle Registration
 
 ```javascript
-hooks.fragment.mount("health-panel", (fragment) => { /* called on mount */ });
-hooks.fragment.unmount("health-panel", (fragment) => { /* called on unmount */ });
+hooks.fragment.mount("health-panel", (bindings, fragment) => { /* called on mount */ });
+hooks.fragment.unmount("health-panel", (bindings, fragment) => { /* called on unmount */ });
 hooks.fragment.update("health-panel", (bindings, fragment) => { /* called on data change */ });
-hooks.fragment.suspend("health-panel", (fragment) => { /* called on suspend */ });
-hooks.fragment.resume("health-panel", (fragment) => { /* called on resume */ });
+hooks.fragment.suspend("health-panel", (bindings, fragment) => { /* called on suspend */ });
+hooks.fragment.resume("health-panel", (bindings, fragment) => { /* called on resume */ });
 ```
+
+Every lifecycle handler receives the same two arguments: the bindings the host passed when it fired that lifecycle (`undefined` when it passed none, in every runtime), then the command buffer proxy.
 
 ## Fragment Content: the Tree Contract
 

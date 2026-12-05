@@ -1,11 +1,13 @@
 //! The deprecation channel, checked against the shared corpus every runtime
 //! answers to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use xript_runtime::{create_runtime_from_value, Deprecation, HostBindings, HostNamespaceMember, RuntimeOptions};
+use xript_runtime::{
+    create_runtime_from_value, Deprecation, ExportRefPolicy, HostBindings, HostNamespaceMember, RuntimeOptions,
+};
 
 const CORPUS: &str = include_str!("../../../spec/deprecation-tests.json");
 
@@ -30,18 +32,35 @@ fn host(case: &Value) -> HostBindings {
     bindings
 }
 
+fn export_refs(case: &Value) -> Option<ExportRefPolicy> {
+    match case.get("exportRefs").and_then(Value::as_str) {
+        Some("throw") => Some(ExportRefPolicy::Throw),
+        Some("report") => Some(ExportRefPolicy::Report),
+        _ => None,
+    }
+}
+
 fn notices(case: &Value) -> Vec<Value> {
     let seen: Arc<Mutex<Vec<Deprecation>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
-    create_runtime_from_value(
+    let rt = create_runtime_from_value(
         case["manifest"].clone(),
         RuntimeOptions {
             host_bindings: host(case),
+            export_refs: export_refs(case),
             on_deprecation: Some(Arc::new(move |notice: &Deprecation| sink.lock().unwrap().push(notice.clone()))),
             ..Default::default()
         },
     )
     .unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
+    for entry in case.get("mods").and_then(Value::as_array).into_iter().flatten() {
+        let sources: HashMap<String, String> = entry["sources"]
+            .as_object()
+            .map(|map| map.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
+            .unwrap_or_default();
+        rt.load_mod(&entry["manifest"].to_string(), sources, &HashSet::new(), None)
+            .unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
+    }
     let recorded = seen.lock().unwrap().clone();
     recorded
         .into_iter()

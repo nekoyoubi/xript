@@ -21,9 +21,16 @@ async function notices(factory, entry) {
 	const seen = [];
 	const runtime = await factory.createRuntime(entry.manifest, {
 		hostBindings: hostFor(entry.provided),
+		exportRefs: entry.exportRefs,
 		onDeprecation: (notice) => seen.push({ ...notice }),
 	});
-	runtime.dispose();
+	try {
+		for (const mod of entry.mods ?? []) {
+			await runtime.loadModAsync(mod.manifest, { fragmentSources: mod.sources });
+		}
+	} finally {
+		runtime.dispose();
+	}
 	return seen;
 }
 

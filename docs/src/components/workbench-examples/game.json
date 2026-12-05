@@ -1,6 +1,6 @@
 {
-	"$schema": "https://xript.dev/schema/manifest/v0.10.json",
-	"xript": "0.10",
+	"$schema": "https://xript.dev/schema/manifest/v0.11.json",
+	"xript": "0.11",
 	"name": "game-hud",
 	"title": "Game HUD",
 	"version": "2.0.0",

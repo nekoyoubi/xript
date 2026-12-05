@@ -1253,11 +1253,11 @@ function generateFragmentAPIPage(): DocPage {
 	lines.push("## Lifecycle Hooks");
 	lines.push("");
 	lines.push("```javascript");
-	lines.push('hooks.fragment.mount(fragmentId, (fragment) => { /* called on mount */ });');
-	lines.push('hooks.fragment.unmount(fragmentId, (fragment) => { /* called on unmount */ });');
+	lines.push('hooks.fragment.mount(fragmentId, (bindings, fragment) => { /* called on mount */ });');
+	lines.push('hooks.fragment.unmount(fragmentId, (bindings, fragment) => { /* called on unmount */ });');
 	lines.push('hooks.fragment.update(fragmentId, (bindings, fragment) => { /* called on data change */ });');
-	lines.push('hooks.fragment.suspend(fragmentId, (fragment) => { /* called on suspend */ });');
-	lines.push('hooks.fragment.resume(fragmentId, (fragment) => { /* called on resume */ });');
+	lines.push('hooks.fragment.suspend(fragmentId, (bindings, fragment) => { /* called on suspend */ });');
+	lines.push('hooks.fragment.resume(fragmentId, (bindings, fragment) => { /* called on resume */ });');
 	lines.push("```");
 	lines.push("");
 

@@ -111,7 +111,7 @@ Scripts cannot dynamically generate and execute code. The `eval()` function, the
 - `setTimeout(string, ms)` and `setInterval(string, ms)` (the string overloads; callback overloads may be allowed if the runtime supports timers)
 - `import()` (dynamic import expressions)
 - Static `import` of any external specifier in a module-format entry (rejected at link time with `ImportDeniedError`)
-- Any runtime-specific mechanism that converts strings to executable code
+- Any runtime-specific mechanism that converts strings to executable code, including an engine-provided `ShadowRealm` (whose `evaluate` compiles a string in a fresh realm) and a global that is a function constructor under another name
 - The `Function` constructor reached any other way: `(function () {}).constructor`, the async, generator, and async-generator equivalents, and the `.constructor.constructor` of any object, array, or error, whether the script made it or a binding handed it over
 
 Replacing the global `Function` is not enough on its own, because every function's prototype chain still leads to the real constructor. A runtime must also point the `constructor` of each function prototype at something that refuses, and must refuse with a `TypeError`.
@@ -149,29 +149,31 @@ These are required for scripts to function as normal JavaScript:
 - Structured clone algorithm types (`ArrayBuffer`, `DataView`, typed arrays)
 - `Proxy`, `Reflect` (scripts may use these on their own objects)
 - `globalThis` (pointing to the restricted global, not the host's global)
+- `queueMicrotask()`
+
+The exact list a mod can rely on is in [Built-in Globals](./bindings.md#the-globals-a-sandbox-promises).
 
 ### Must Be Unavailable
 
 These must not be accessible to scripts:
 
-- `eval`, `Function` constructor (covered by the no-eval guarantee)
+- a working `eval` or `Function` constructor (covered by the no-eval guarantee; both stay on the global object only as functions that throw a `TypeError`)
+- `ShadowRealm` (covered by the no-eval guarantee)
 - `import`, `require`, `importScripts` (no module loading)
 - `fetch`, `XMLHttpRequest`, `WebSocket` (no network access unless provided by a binding)
 - `setTimeout`, `setInterval`, `requestAnimationFrame` (no timers unless provided by a binding)
+- `performance`, `DOMException`, `WebAssembly`, `structuredClone` (host-flavored globals, which would differ by engine)
 - `process`, `Deno`, `window`, `document`, `navigator` (no platform globals)
-- `SharedArrayBuffer`, `Atomics` (no shared memory with host)
 - `Worker`, `ServiceWorker` (no thread spawning)
 - `__proto__` mutation (prototype chain must be frozen)
 
-### Host-Determined
+### Engine-Dependent
 
-These may or may not be available depending on the host's security requirements:
+Newer or engine-specific language built-ins (`WeakRef`, `FinalizationRegistry`, `Iterator`, `Float16Array`, `SharedArrayBuffer`, `Atomics`, `Intl`, and the like) are left in place where an engine has them and are not promised. A mod feature-tests before using one. A sandbox has no workers and no way to post a message, so `SharedArrayBuffer` and `Atomics` give a script no other thread to share memory with.
 
-- `structuredClone` (safe but some hosts may omit it)
-- `TextEncoder`, `TextDecoder` (safe but adds surface area)
-- `crypto.getRandomValues()` (safe for generating random data; `crypto.subtle` should be unavailable unless needed)
-- `Intl` formatting APIs (safe but adds surface area)
-- Iterator and generator support (safe, generally should be available)
+### Host-Provided
+
+A host that wants a mod to have `TextEncoder`, `crypto.getRandomValues()`, a clock, timers, or similar declares them as bindings. The runtime installs none of them itself.
 
 ## Trust Model
 

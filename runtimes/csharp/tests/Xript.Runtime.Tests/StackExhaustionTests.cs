@@ -31,6 +31,34 @@ public class StackExhaustionTests
         rt.Dispose();
     }
 
+    public static TheoryData<int, string> EntryCases()
+    {
+        var data = new TheoryData<int, string>();
+        var cases = Corpus()["entryCases"]!.AsArray();
+        for (var i = 0; i < cases.Count; i++)
+            data.Add(i, cases[i]!["name"]!.GetValue<string>());
+        return data;
+    }
+
+    /// <summary><c>spec/stack-tests.json</c> entry cases: a deeply nested entry fails to load as an entry error or loads, and the runtime stays usable.</summary>
+    [Theory]
+    [MemberData(nameof(EntryCases))]
+    public void Matches_The_Shared_Stack_Entry_Corpus(int index, string name)
+    {
+        var corpus = Corpus();
+        var entry = corpus["entryCases"]!.AsArray()[index]!;
+        var source = entry["prefix"]!.GetValue<string>()
+            + string.Concat(Enumerable.Repeat(entry["repeat"]!.GetValue<string>(), entry["count"]!.GetValue<int>()))
+            + entry["suffix"]!.GetValue<string>();
+        var rt = XriptRuntime.Create(corpus["entryManifest"]!.ToJsonString());
+        var failure = Record.Exception(() => rt.LoadMod(
+            """{ "xript": "0.10", "name": "deep", "version": "1.0.0", "entry": "main.js" }""",
+            new Dictionary<string, string> { ["main.js"] = source }));
+        Assert.True(failure is null or ModEntryException, $"{name}: got {failure?.GetType().Name}: {failure?.Message}");
+        Assert.Equal(corpus["afterExpected"]!.GetValue<int>(), rt.Execute(corpus["after"]!.GetValue<string>()).Value.GetInt32());
+        rt.Dispose();
+    }
+
     private static System.Text.Json.Nodes.JsonObject Corpus()
     {
         var dir = AppContext.BaseDirectory;

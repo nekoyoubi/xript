@@ -25,6 +25,7 @@ Every runtime enforces the same security model regardless of the host language o
 - **No denial of service.** Execution limits (`timeout_ms`, `memory_mb`, `max_stack_depth`) prevent runaway scripts from consuming unbounded resources.
 - **No implicit trust.** Capabilities are opt-in and default to empty. A script cannot call a capability-gated binding unless the host explicitly grants that capability.
 - **No eval.** `eval()`, `new Function()`, and dynamic code generation are blocked at the engine level across all four runtimes.
+- **The same globals.** A mod sees the same promised globals on every runtime: the standard built-ins, `queueMicrotask`, and xript's own. Host-flavored globals such as `performance` exist on none of them; newer language built-ins such as `WeakRef` depend on the engine and should be feature-tested. See [Built-in Globals](/spec/bindings/#the-globals-a-sandbox-promises).
 
 For the full security specification, see [Security](/spec/security).
 
