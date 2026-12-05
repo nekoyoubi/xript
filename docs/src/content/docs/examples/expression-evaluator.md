@@ -13,7 +13,7 @@ The manifest declares 11 bindings across two categories: math operations and str
 
 ```json
 {
-  "$schema": "https://xript.dev/schema/manifest/v0.9.json",
+  "$schema": "https://xript.dev/schema/manifest/v0.11.json",
   "xript": "0.9",
   "name": "expression-evaluator",
   "version": "1.0.0",

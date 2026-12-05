@@ -1,0 +1,113 @@
+{
+  "description": "Conformance corpus for the unhandled rejection sink (`onUnhandledRejection` in `@xriptjs/runtime-node`, `on_unhandled_rejection` in Rust, `OnUnhandledRejection` in C#). A promise in the sandbox that rejects and still has no handler once the host call that queued it has finished, its promise jobs drained, is reported to the sink once. A rejection that gains a handler before then is never reported. Every runtime runs each case three times: with no sink, with a sink that records what it hears, and with a sink that throws on every call. A step's result must equal its `expect` in all three runs; only the recording run compares `rejections`.",
+  "notes": [
+    "Each case builds a runtime from `manifest`, supplying the async host binding `fail(message)`, which returns a promise rejected with an `Error` carrying `message`, and loads each entry of `mods` as `spec/hook-error-tests.json` loads its mods.",
+    "Step kinds. `{ execute, expect, rejections }`: runs the source through the synchronous `execute`. `{ executeAsync, expect, rejections }`: runs it through the async entry point. `{ as, invoke, args, expect, rejections }`: invokes the named export of mod `as` through the runtime's owned-export invocation. `{ load: { name, source, module }, rejections }`: loads a mod named `name` whose entry is `source` (an ES module entry when `module` is true) through the runtime's mod load, the async one where the runtime has it; what the sink heard is read once the load returns. Results are compared after a JSON round trip.",
+    "When is a rejection unhandled: when it still has no handler after the host call that queued it returns with its job queue drained. A runtime whose engine reports rejections as they happen (Rust's `rquickjs` tracker, Jint's `PromiseRejectionTracker`) collects them during the call, drops any that gain a handler, and reports the rest as the call ends. Node reports from the process's `unhandledRejection` event, which arrives after the call returns, so a Node runner yields one macrotask after each step before reading what the sink heard.",
+    "Each entry of `rejections` is one call to the sink, in order, compared as `spec/hook-error-tests.json` compares `errors`: only the fields an entry names, `messageContains` as a substring, and `stack` a string or null. The reason is read as a thrown value is read there.",
+    "`mod` is the mod whose code was running when the promise rejected. A runtime whose engine reports rejections as they happen knows it and compares it. Node hears of a rejection only after the call has returned and reports `null`, so it does not compare `mod`.",
+    "An async binding's rejection reaches the script as the runtime's binding failure, so its `name` is not pinned; its `message` contains the host's message.",
+    "An `executeAsync` step needs an async entry point that hands the script a real promise from an async binding. A runtime whose async bindings settle before the script sees them (C#, as in `spec/async-tests.json`) skips those steps.",
+    "`skip` names the runtimes that do not run this corpus and why."
+  ],
+  "skip": {
+    "js": "the QuickJS-WASM build behind @xriptjs/runtime exposes no promise rejection tracker, so this runtime cannot tell a handled rejection from an unhandled one; it accepts onUnhandledRejection, warns once at creation that the sink is never called, and never calls it (see the engine fidelity notes in spec/hooks.md)"
+  },
+  "manifest": {
+    "xript": "0.10",
+    "name": "rejection-probe",
+    "bindings": {
+      "fail": {
+        "description": "Rejects with an Error carrying message.",
+        "async": true,
+        "params": [{ "name": "message", "type": "string" }]
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "a floating rejected promise is reported",
+      "steps": [
+        { "execute": "Promise.reject(new Error('floating')); 1", "expect": 1, "rejections": [{ "mod": null, "name": "Error", "message": "floating" }] }
+      ]
+    },
+    {
+      "name": "a rejection handled in the same call is not reported",
+      "steps": [
+        { "execute": "Promise.reject(new Error('caught')).catch(function () {}); 1", "expect": 1, "rejections": [] }
+      ]
+    },
+    {
+      "name": "a rejection handled after a later promise job in the same call is not reported",
+      "steps": [
+        { "execute": "var p = Promise.reject(new Error('late')); Promise.resolve().then(function () { p.catch(function () {}); }); 1", "expect": 1, "rejections": [] }
+      ]
+    },
+    {
+      "name": "a throw inside a then callback with no catch is reported",
+      "steps": [
+        { "execute": "Promise.resolve(1).then(function () { throw new TypeError('in then'); }); 1", "expect": 1, "rejections": [{ "name": "TypeError", "message": "in then" }] }
+      ]
+    },
+    {
+      "name": "an async function that throws and is never awaited is reported",
+      "steps": [
+        { "execute": "(async function () { throw new RangeError('never awaited'); })(); 1", "expect": 1, "rejections": [{ "name": "RangeError", "message": "never awaited" }] }
+      ]
+    },
+    {
+      "name": "a rejected non-error reason is reported as text",
+      "steps": [
+        { "execute": "Promise.reject('plain'); 1", "expect": 1, "rejections": [{ "name": "Error", "message": "plain", "stack": null }] }
+      ]
+    },
+    {
+      "name": "each unhandled rejection is reported once, in the order they rejected",
+      "steps": [
+        {
+          "execute": "Promise.reject(new Error('one')); Promise.reject(new Error('two')).catch(function () {}); Promise.reject(new Error('three')); 1",
+          "expect": 1,
+          "rejections": [{ "message": "one" }, { "message": "three" }]
+        },
+        { "execute": "2", "expect": 2, "rejections": [] }
+      ]
+    },
+    {
+      "name": "an awaited rejection the script catches is not reported",
+      "steps": [
+        { "executeAsync": "try { await fail('denied'); } catch (e) { return e.message.indexOf('denied') >= 0; }", "expect": true, "rejections": [] }
+      ]
+    },
+    {
+      "name": "an async binding that rejects with nobody listening is reported",
+      "steps": [
+        { "executeAsync": "fail('nobody listened'); return 1;", "expect": 1, "rejections": [{ "messageContains": "nobody listened" }] }
+      ]
+    },
+    {
+      "name": "a mod's floating rejection carries its mod id",
+      "mods": [
+        {
+          "name": "alpha",
+          "exports": ["drop"],
+          "source": "xript.exports.register('drop', function () { Promise.reject(new Error('dropped')); return 'done'; });"
+        }
+      ],
+      "steps": [
+        { "as": "alpha", "invoke": "drop", "args": [], "expect": "done", "rejections": [{ "mod": "alpha", "name": "Error", "message": "dropped" }] }
+      ]
+    },
+    {
+      "name": "a classic entry's floating rejection is reported when the load returns",
+      "steps": [
+        { "load": { "name": "alpha", "source": "Promise.reject(new Error('at load'));" }, "rejections": [{ "mod": "alpha", "name": "Error", "message": "at load" }] }
+      ]
+    },
+    {
+      "name": "a module entry's floating rejection is reported when the load returns",
+      "steps": [
+        { "load": { "name": "alpha", "module": true, "source": "Promise.reject(new Error('at module load')); export function f() { return 1; }" }, "rejections": [{ "mod": "alpha", "name": "Error", "message": "at module load" }] }
+      ]
+    }
+  ]
+}

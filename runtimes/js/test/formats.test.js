@@ -127,7 +127,41 @@ describe("host-declared fragment vocabulary", () => {
 		assert.equal(result.contentType, "tree");
 		assert.equal(result.html, "");
 		assert.equal(result.format, DEMO_FORMAT);
-		assert.equal(result.tree[0].children[0].props.value, "61");
+		assert.equal(result.tree[0].children[0].props.value, 61);
+		runtime.dispose();
+	});
+
+	it("keeps a bound prop's declared type on every update", () => {
+		const runtime = componentRuntime();
+		const mod = runtime.loadMod({
+			xript: "0.8",
+			name: "typed-updates",
+			version: "1.0.0",
+			fills: {
+				panel: [{
+					id: "typed-panel",
+					format: DEMO_FORMAT,
+					inline: true,
+					source: JSON.stringify(["Panel", {},
+						["Progress", { "data-bind": "ratio" }],
+						["Progress", { "data-bind": "ratio * 100" }],
+						["Link", { "data-bind": "ratio" }],
+					]),
+					bindings: [{ name: "ratio", path: "stats.ratio" }],
+				}],
+			},
+		});
+
+		const props = (result) => result.tree[0].children.map((node) => node.props);
+		const first = props(mod.updateBindings({ stats: { ratio: 0.62 } })[0]);
+		assert.equal(first[0].value, 0.62);
+		assert.equal(first[1].value, 62);
+		assert.equal(first[2].label, "0.62");
+
+		const second = props(mod.updateBindings({ stats: { ratio: 0.25 } })[0]);
+		assert.equal(second[0].value, 0.25);
+		assert.equal(second[1].value, 25);
+		assert.equal(second[2].label, "0.25");
 		runtime.dispose();
 	});
 

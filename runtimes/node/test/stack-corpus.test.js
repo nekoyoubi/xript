@@ -19,4 +19,21 @@ describe("stack corpus", () => {
 			}
 		});
 	}
+
+	for (const entryCase of corpus.entryCases ?? []) {
+		it(`entry: ${entryCase.name}`, () => {
+			const runtime = createRuntime(corpus.entryManifest, { hostBindings: {} });
+			try {
+				const source = entryCase.prefix + entryCase.repeat.repeat(entryCase.count) + entryCase.suffix;
+				try {
+					runtime.loadMod({ xript: "0.10", name: "deep", version: "1.0.0", entry: "main.js" }, { fragmentSources: { "main.js": source } });
+				} catch (error) {
+					assert.equal(error.name, "ModEntryError", `${error.name}: ${error.message}`);
+				}
+				assert.equal(runtime.execute(corpus.after).value, corpus.afterExpected);
+			} finally {
+				assert.doesNotThrow(() => runtime.dispose());
+			}
+		});
+	}
 });

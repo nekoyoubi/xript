@@ -70,8 +70,8 @@ export const EXAMPLES: Record<string, WorkbenchExample> = {
 };
 
 export const CUSTOM_MANIFEST = {
-	$schema: "https://xript.dev/schema/manifest/v0.10.json",
-	xript: "0.10",
+	$schema: "https://xript.dev/schema/manifest/v0.11.json",
+	xript: "0.11",
 	name: "my-app",
 	version: "1.0.0",
 	slots: [{ id: "main", description: "The main content area.", accepts: ["text/html", "application/j5ml+json"] }],

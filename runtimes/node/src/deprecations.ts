@@ -1,5 +1,5 @@
 /** The codes the runtime raises on its deprecation channel. See `spec/deprecations.md`. */
-export type DeprecationCode = "binding-shadows-builtin" | "unbudgeted-handler";
+export type DeprecationCode = "binding-shadows-builtin" | "unbudgeted-handler" | "unchecked-export-ref";
 
 /** One notice on the deprecation channel. */
 export interface Deprecation {

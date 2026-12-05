@@ -1,6 +1,7 @@
 import type { QuickJSContext, QuickJSAsyncContext, QuickJSHandle } from "quickjs-emscripten-core";
 import { CallbackError, RetainError } from "./errors.js";
 import { callScriptFunction, type CallbackSupport } from "./callbacks.js";
+import { unwrapCall } from "./crossing.js";
 import type { CallerContext } from "./caller-context.js";
 import type { CancellationToken } from "./sandbox.js";
 import { registerRetainedHandle } from "./retained-handles.js";
@@ -29,6 +30,8 @@ export interface RetainedOptions {
 	/** The budget of a call made between script calls. */
 	timeoutMs: number;
 	pushInterruptFrame: (deadline: number, cancellation?: CancellationToken) => () => void;
+	/** Runs the queued promise jobs in the caller frame open now; returns what stopped one, or `null`. */
+	runJobs?: () => unknown;
 	cancellation?: CancellationToken;
 }
 
@@ -42,6 +45,8 @@ interface RetainedRecord {
 	binding: string;
 	released: boolean;
 	handle: RetainedCallback;
+	/** The order it was retained in, for {@link RetainedRegistry.releaseOwnerSince}. */
+	sequence: number;
 }
 
 /**
@@ -69,6 +74,7 @@ const FUNCTION_ID_SOURCE = `(function () {
 export class RetainedRegistry {
 	private readonly live = new Map<string, RetainedRecord>();
 	private readonly idOf: QuickJSHandle;
+	private retainedCount = 0;
 
 	constructor(
 		private readonly context: Context,
@@ -87,7 +93,8 @@ export class RetainedRegistry {
 		if (!retainable) throw new RetainError(binding, "undeclared");
 		if (this.live.size >= this.options.limit) throw new RetainError(binding, "limit", this.options.limit);
 
-		const record = { key, fn: fn.dup(), owner, binding, released: false } as RetainedRecord;
+		this.retainedCount += 1;
+		const record = { key, fn: fn.dup(), owner, binding, released: false, sequence: this.retainedCount } as RetainedRecord;
 		const handle: RetainedCallback = Object.freeze({
 			call: (...args: unknown[]) => this.invoke(record, args),
 			release: () => this.release(record),
@@ -115,6 +122,22 @@ export class RetainedRegistry {
 		return released;
 	}
 
+	/** How many callbacks have been retained so far, for {@link releaseOwnerSince}. */
+	mark(): number {
+		return this.retainedCount;
+	}
+
+	/** Releases the callbacks `mod` supplied after `mark` was taken; returns how many. */
+	releaseOwnerSince(mod: string, mark: number): number {
+		let released = 0;
+		for (const record of [...this.live.values()]) {
+			if (record.owner !== mod || record.sequence <= mark) continue;
+			this.release(record);
+			released++;
+		}
+		return released;
+	}
+
 	/** Releases everything; must run before the context is disposed. */
 	dispose(): void {
 		for (const record of [...this.live.values()]) this.release(record);
@@ -123,7 +146,7 @@ export class RetainedRegistry {
 
 	private functionId(fn: QuickJSHandle): number {
 		const result = this.context.callFunction(this.idOf, this.context.undefined, fn);
-		const handle = this.context.unwrapResult(result);
+		const handle = unwrapCall(this.context, result);
 		const id = this.context.getNumber(handle);
 		handle.dispose();
 		return id;
@@ -158,10 +181,16 @@ export class RetainedRegistry {
 		const { pushInterruptFrame, timeoutMs, cancellation } = this.options;
 		const popInterrupt = pushInterruptFrame(Date.now() + timeoutMs, cancellation);
 		let outcome;
+		let jobsStopped: unknown = null;
 		try {
 			outcome = callScriptFunction(this.context, this.support, record.fn, args, record.binding);
+			if (outcome.kind !== "limit") jobsStopped = this.options.runJobs?.() ?? null;
 		} finally {
 			popInterrupt();
+		}
+		if (jobsStopped !== null && outcome.kind !== "limit") {
+			if (outcome.kind === "threw") outcome.error.dispose();
+			throw new CallbackError(record.binding, "limit");
 		}
 		switch (outcome.kind) {
 			case "returned":

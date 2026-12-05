@@ -34,13 +34,27 @@ async function runCase(testCase, debug = false) {
 			} else if ("fragment" in step) {
 				assert.equal(runtime.fireFragmentHook(step.fragment, step.lifecycle).length, step.ops, label);
 			} else if ("invoke" in step) {
-				const value = runtime.invokeModExport(step.mod, step.invoke, []);
+				const invoke = () => ("mod" in step ? runtime.invokeModExport(step.mod, step.invoke, []) : runtime.invokeExport(step.invoke, []));
+				if ("throws" in step) {
+					assert.throws(invoke, (error) => error.message.includes(step.throws), label);
+					continue;
+				}
+				const value = invoke();
 				if ("logs" in step) assert.deepEqual(logs.map((args) => args.join(" ")), step.logs, label);
 				else assert.deepEqual(value, step.expected, label);
 			} else if ("emit" in step) {
 				assert.deepEqual(runtime.emit(step.emit, step.payload), step.expected, label);
 			} else if ("execute" in step) {
-				assert.deepEqual(runtime.execute(step.execute).value, step.expected, label);
+				if ("throws" in step) assert.throws(() => runtime.execute(step.execute), (error) => error.message.includes(step.throws), label);
+				else assert.deepEqual(runtime.execute(step.execute).value, step.expected, label);
+			} else if ("fireAsync" in step) {
+				assert.deepEqual(await runtime.fireHookAsync(step.fireAsync, { data: step.data }), step.expected, label);
+			} else if ("invokeAsync" in step) {
+				assert.deepEqual(await runtime.invokeModExportAsync(step.mod, step.invokeAsync, []), step.expected, label);
+			} else if ("emitAsync" in step) {
+				assert.deepEqual(await runtime.emitAsync(step.emitAsync, step.payload), step.expected, label);
+			} else if ("executeAsync" in step) {
+				assert.deepEqual((await runtime.executeAsync(step.executeAsync)).value, step.expected, label);
 			} else {
 				assert.fail(`unknown step ${label}`);
 			}

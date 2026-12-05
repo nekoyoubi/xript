@@ -153,7 +153,7 @@ Subscribing refuses, with a `BindingError`, an empty id, a non-function handler,
 
 ### Ownership
 
-Every subscription belongs to the mod that made it: the runtime's caller context at the moment `on` ran. The runtime enters a mod's context while it runs that mod's entry script, an export invoked in that mod's namespace, or a handler that mod subscribed. A call that awaits and resumes keeps its owner across the await, whatever other calls ran meanwhile (see [Caller Identity](./bindings.md#caller-identity)). Code no mod owns, such as host-run `execute` or a continuation that resumed after the call that started it had returned, has no owner, and its subscriptions are *untracked*. Having no owner grants no privilege: untracked code is treated like any other owner.
+Every subscription belongs to the mod that made it: the runtime's caller context at the moment `on` ran. The runtime enters a mod's context while it runs that mod's entry script, an export invoked in that mod's namespace, or a handler that mod subscribed. A call that awaits and resumes keeps its owner across the await, whatever other calls ran meanwhile (see [Caller Identity](./bindings.md#caller-identity)). Code no mod owns, such as host-run `execute`, a continuation host-run code queued, or a continuation whose queuing mod the runtime cannot tell apart (see [Caller Identity](./bindings.md#caller-identity)), has no owner, and its subscriptions are *untracked*. Having no owner grants no privilege: untracked code is treated like any other owner.
 
 - `events.cancel(idOrSubscription)` returns `{ cancelled, spent }`. The first cancel answers `{ cancelled: true, spent: false }` and a repeat answers `{ cancelled: false, spent: false }`. For a `once` that has already fired it answers `{ cancelled: false, spent: true }`. Cancelling another owner's subscription needs the `events.off` capability.
 - `events.off(id)` drops the caller's own listeners on that event and returns how many. With `events.off` it drops everyone's.
@@ -170,6 +170,16 @@ const results = runtime.emit("player.damaged", { amount: 25, source: "trap" });
 ```
 
 The id may be any concrete id that [resolves](#resolution) to a declared entry, and an id that does not resolve delivers to nobody and returns `[]`. Handlers run in subscription order against a snapshot taken when the emit starts. A listener cancelled during the dispatch is skipped, and one added during it waits for the next emit. Results come back in order.
+
+A subscriber can return a promise, and the host emits two ways that differ only in how they read one, exactly as a hook fires two ways (see [Async Hooks](#async-hooks)):
+
+| Runtime | Synchronous emit | Asynchronous emit |
+|---|---|---|
+| `@xriptjs/runtime`, `@xriptjs/runtime-node` | `emit` | `emitAsync` |
+| `xript-runtime` (Rust) | `emit`, `emit_tagged` | `emit_async`, `emit_tagged_async` |
+| `Xript.Runtime` (C#) | `Emit` | `EmitAsync` |
+
+The asynchronous emit runs every subscriber as the synchronous emit does, then awaits each result that is a native promise before reading it, keeping subscription order; a promise that rejects reads as `undefined` and its reason goes to the handler-failure sink with kind `event`. The synchronous emit never hands the host a promise's internals: in `@xriptjs/runtime` and `@xriptjs/runtime-node` the result reads as `undefined` and the sink hears an `AsyncHandlerError` naming `emitAsync()`; Rust and C# settle it once the job queue has run, and their asynchronous emit does the same: a promise that rejected reads as `undefined` and is reported like a throw, and one still pending (waiting on something the host settles later, such as an async binding) reads as `undefined` and is reported as an `AsyncHandlerError`, so an emit never waits on the host. `spec/hook-error-tests.json` pins both emits (`emitAsync` steps, and `promise: true` on an `emit` step).
 
 A mod may emit only an event declared with `"emit": "mods"`:
 
@@ -235,7 +245,7 @@ A host that already runs an event bus, with its own catalogue and its own answer
 - **The built-in bus's host API is refused.** No script can subscribe to the built-in bus in this mode, so a host `emit`, `declareEvent`, or `cancelOwned` (in Rust also the tagged and async forms, on a runtime, a handle, or a pool) throws a host events error instead of answering an empty list that looks like success. The host emits on its own bus.
 - **Hooks are untouched.** `hooks`, hook fills, and event-typed slots dispatch through the hook path, never through the bus, and behave as before.
 - **Typegen types the binding.** Whenever the manifest declares a top-level `events` binding, `xript typegen` (host-facing and `--ambient`) types `events` as that binding and emits none of the built-in bus's API. A catalogue beside it still yields the `XriptEvents` id-to-payload map.
-- **Off by default.** Without the option nothing changes.
+- **Off by default.** Without the option every runtime installs the built-in bus as `events` over a host's `events` binding, with or without a catalogue, and raises `binding-shadows-builtin` (see [Built-in Globals](./bindings.md#built-in-globals)).
 
 `spec/host-events-tests.json` pins the mode in all four runtimes.
 
@@ -272,7 +282,22 @@ Hooks can be declared async, controlled by the host:
 }
 ```
 
-When `async` is true, handlers can use `await` and `fireHook` returns a Promise. The host must use the async runtime variant (`initXriptAsync` / async-capable `createRuntime`) for async hooks.
+A handler (or a hook fill's export) can return a promise whether or not the hook declares `async`. Every runtime fires a hook two ways, and they differ only in how they read a promise result:
+
+| Runtime | Synchronous fire | Asynchronous fire |
+|---|---|---|
+| `@xriptjs/runtime`, `@xriptjs/runtime-node` | `fireHook` | `fireHookAsync` |
+| `xript-runtime` (Rust) | `fire_hook`, `fire_hook_phase` | `fire_hook_async`, `fire_hook_phase_async` |
+| `Xript.Runtime` (C#) | `FireHook` | `FireHookAsync` |
+
+The asynchronous fire runs every handler exactly as the synchronous fire does, in registration order and all within the fire, then awaits each result that is a native promise before reading it. Results keep registration order whatever order the promises settle in. A promise that rejects reads as `undefined`, and its reason goes to the handler-failure sink (see [Handler Errors](#handler-errors)). A promise still pending once nothing is left that could settle it (the job queue has run, and no async binding a handler is waiting on has host work outstanding) reads as `undefined` and is reported as an `AsyncHandlerError`, so a fire never waits on a promise that can never settle; one waiting on an async binding is awaited until that binding settles and its continuations have run. The asynchronous emit does the same. A thenable that is not a native promise is read as the object it is, as it always was.
+
+The synchronous fire never hands the host a promise's internals: a promise used to cross as an empty object, which carried nothing. What it does instead follows what each runtime's synchronous `execute` does with a promise result (see [execution.md](./execution.md) and `spec/async-tests.json`):
+
+- A runtime that cannot settle a promise on a synchronous call (`@xriptjs/runtime`, `@xriptjs/runtime-node`) reads that handler's result as `undefined` and reports an `AsyncHandlerError` to the handler-failure sink, naming the asynchronous fire to use instead.
+- A runtime that settles promise results on its synchronous entry points (Rust, C#) settles this one too. A settled promise that rejected reads as `undefined` and is reported like a throw. Both read a promise still pending once the job queue has drained as `undefined` and report an `AsyncHandlerError`.
+
+`spec/hook-error-tests.json` pins both fires (`promise: true` steps).
 
 ## Execution Limits
 
@@ -307,25 +332,60 @@ Where the runtimes stand:
 
 ### Handler Errors
 
-When a hook handler throws an error, the runtime:
+When a hook handler throws, the runtime catches the error, gives that handler's result as `undefined`, and runs the remaining handlers. One handler's error does not prevent other handlers from running. The same holds for a hook fill whose export throws, an `events` subscriber that throws, and a fragment lifecycle handler that throws (see [fragments.md](./fragments.md)).
 
-1. Catches the error
-2. Wraps it in a `HookError` with the hook name and phase
-3. Logs it via the host console
-4. Continues executing remaining handlers
+Nothing is logged by default. A host that wants to hear these failures passes a handler-failure sink when it creates the runtime:
 
-One handler's error does not prevent other handlers from running. The `fireHook` return value includes results from successful handlers; failed handlers contribute `undefined`.
+| Runtime | Option | Notice |
+|---|---|---|
+| `@xriptjs/runtime`, `@xriptjs/runtime-node` | `onHookError` | `HookError` |
+| `xript-runtime` (Rust) | `RuntimeOptions::on_hook_error` | `HookError` |
+| `Xript.Runtime` (C#) | `RuntimeOptions.OnHookError` | `HookError` |
+
+The sink is called once for each failure, as it happens, with:
+
+- `kind`: `hook` for a hook handler or hook fill, `event` for an `events` subscriber, `fragment` for a fragment lifecycle handler
+- `id`: the hook id, the event id the subscriber subscribed to, or the fragment id
+- `phase`: the phase a phased fire named, or the fragment lifecycle (`mount`, `update`, ...); otherwise null
+- `mod`: the mod that registered the handler (or filled the slot), or null for host code
+- `name`, `message`, `stack`: the thrown value, read the same way in every runtime. `name` is its `name` when that is a string and `"Error"` otherwise; `message` is its `message` when that is a string and `""` otherwise; `stack` is its `stack` when that is a string and null otherwise, and its text is engine-specific. A getter that throws while being read leaves that field at its default. A thrown non-object reads as `"Error"`, its text, and a null stack
+
+This is how a capability refusal inside a handler becomes visible: the handler's `CapabilityDeniedError` arrives at the sink with the mod that raised it. A hook fill's failure is reported with the hook as its `id` and the filling mod as its `mod`; its `name` may be the runtime's export-invocation error rather than the one the export threw, and its `message` carries the thrown message.
+
+The sink changes nothing about the fire: results are the same with it, without it, and with a sink that throws, which the runtime absorbs. Without a sink no thrown value is ever read, so a getter on an error object runs exactly as often as it did before the sink existed. `spec/hook-error-tests.json` is the conformance corpus every runtime asserts, running each case all three ways.
 
 The fire itself can still fail, and then the host hears about it rather than getting an empty result. Hook data or an event payload that cannot cross into the sandbox, such as a retained callback the host already released, fails the fire with the callback error (reason `released`) before any handler runs. A fire stopped by its budget fails with the execution-limit error. Every runtime surfaces both; `spec/callback-tests.json` pins the first.
 
 **Commands do the opposite, deliberately.** Swallowing an error is right for a fire-and-forget lifecycle notification and wrong for a user-triggered action, so a failing command handler propagates its error to the caller rather than contributing `undefined`. See [commands.md](./commands.md#invocation).
 
+### Unhandled Rejections
+
+A promise in the sandbox can reject with nobody listening: an async binding whose promise the script never awaits, a `then` callback that throws with no `catch` after it, an async function called and dropped. Every runtime contains such a rejection, so it cannot stop the host, and by default it is silent. A host that wants to hear it passes a rejection sink:
+
+| Runtime | Option | Notice |
+|---|---|---|
+| `@xriptjs/runtime` | `onUnhandledRejection` | never called (the QuickJS-WASM build has no rejection tracker; see below) |
+| `@xriptjs/runtime-node` | `onUnhandledRejection` | `UnhandledRejection` |
+| `xript-runtime` (Rust) | `RuntimeOptions::on_unhandled_rejection` | `UnhandledRejection` |
+| `Xript.Runtime` (C#) | `RuntimeOptions.OnUnhandledRejection` | `UnhandledRejection` |
+
+The notice carries `mod`, the mod whose code was running when the promise rejected (null for host code or where the runtime cannot know), and the reason's `name`, `message`, and `stack`, read as a handler's thrown value is read.
+
+A rejection is unhandled when it still has no handler after the host call that queued it has returned with its job queue drained. A promise rejected and then given a handler by a later job in the same call is never reported. Each unhandled rejection is reported once, in the order the promises rejected. A sink that throws changes nothing. `spec/rejection-tests.json` is the conformance corpus.
+
+**Engine fidelity.** Tracking a rejection needs the engine to say when a rejected promise gains its first handler, and the runtimes get that from different places:
+
+- `xript-runtime` uses the QuickJS host promise rejection tracker that `rquickjs` exposes, collects rejections during each call with the calling mod, and reports what is left as the call ends.
+- `Xript.Runtime` uses Jint's `PromiseRejectionTracker` the same way. Its async bindings settle before the script sees them, so a rejected async binding throws at the call instead of handing back a rejected promise.
+- `@xriptjs/runtime-node` shares the host's V8 isolate and hears rejections from the process's `unhandledRejection` event, which arrives after the call has returned. It cannot know the mod, so `mod` is always null, and it reads the reason without running any script accessor, so `stack` is null.
+- `@xriptjs/runtime` cannot track rejections. The QuickJS-WASM build it runs on does not expose the engine's rejection tracker, and nothing a script can observe stands in for it (`await` attaches a handler without calling anything a sandbox could watch). It accepts `onUnhandledRejection` so a host written for every runtime still type-checks, warns once at creation through the console handler that the sink will never be called, and never calls it. It skips `spec/rejection-tests.json`.
+
 ### Error Types
 
 | Error | When Thrown |
 |-------|------------|
-| `HookError` | A handler failed during execution |
 | `CapabilityDeniedError` | Registration attempted without the required capability |
+| `AsyncHandlerError` | Never thrown. The `name` the handler-failure sink reports for a handler's promise that a synchronous fire could not read |
 
 ## Hook Granularity
 

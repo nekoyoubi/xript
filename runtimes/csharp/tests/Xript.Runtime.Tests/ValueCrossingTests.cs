@@ -28,7 +28,8 @@ public class ValueCrossingTests
             }
           },
           "hooks": { "probe": { "description": "Reports its payload." } },
-          "events": [{ "id": "probed", "description": "Reports its payload." }]
+          "events": [{ "id": "probed", "description": "Reports its payload." }],
+          "limits": { "timeout_ms": 60000 }
         }
         """;
 

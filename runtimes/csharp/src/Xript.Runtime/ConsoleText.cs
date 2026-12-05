@@ -58,7 +58,7 @@ internal sealed partial class Crossing
         if (value.IsString()) return value.AsString();
         if (value.IsSymbol()) return SymbolText(value);
         var source = value as ObjectInstance;
-        if (source is not null && IsCallable(source)) return TypeConverter.ToString(source);
+        if (source is not null && IsCallable(source)) return TypeConverter.ToString(_engine.Call(_functionText, JsValue.Undefined, [source]));
         var isError = source is not null && _engine.Call(_isError, JsValue.Undefined, [source]).AsBoolean();
 
         var named = new Dictionary<string, JsValue>();
@@ -108,7 +108,7 @@ internal sealed partial class Crossing
     {
         try
         {
-            return obj.Get(key);
+            return HandlerFailures.ReadUnshared(obj, key);
         }
         catch (JavaScriptException)
         {
@@ -241,7 +241,7 @@ internal sealed partial class Crossing
                 string text;
                 try
                 {
-                    value = source.Get(key);
+                    value = Unshared(source, key);
                     if (value is ObjectInstance || value.Type == Types.BigInt)
                         value = Prepare(value, key);
                     if (value.IsUndefined() || value.IsSymbol() || (value is ObjectInstance candidate && IsCallable(candidate)))

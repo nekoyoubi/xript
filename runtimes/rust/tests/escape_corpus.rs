@@ -77,3 +77,86 @@ fn run_corpus(mode: RuntimeMode) {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+fn waiting() -> HostBindings {
+    let mut bindings = HostBindings::new();
+    bindings.add_async_function("wait", |args: &[Value]| {
+        let ms = args.first().and_then(Value::as_u64).unwrap_or(0);
+        async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            std::future::poll_fn(|cx| {
+                if std::time::Instant::now() >= deadline {
+                    return std::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            })
+            .await;
+            Ok(Value::Null)
+        }
+    });
+    bindings
+}
+
+fn continuations_stop(mode: RuntimeMode) {
+    let corpus: Value = serde_json::from_str(CORPUS).unwrap();
+    let section = &corpus["continuations"];
+    let mut failures = Vec::new();
+    for entry in section["cases"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let runtime = create_runtime_from_value(
+            section["manifest"].clone(),
+            RuntimeOptions { host_bindings: waiting(), mode, ..Default::default() },
+        )
+        .unwrap();
+        let outlives = entry["outlives"].as_bool() == Some(true);
+        match pollster::block_on(runtime.execute_async(entry["script"].as_str().unwrap())) {
+            Err(xript_runtime::XriptError::ExecutionLimit { limit }) if limit == "timeout_ms" => {}
+            Ok(_) if outlives => {
+                pollster::block_on(runtime.idle());
+                match runtime.execute("1 + 1") {
+                    Ok(result) if result.value == 2 => {}
+                    other => failures.push(format!("{name}: after idle, {other:?}")),
+                }
+            }
+            other => failures.push(format!("{name}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn idle_stops_a_continuation_that_outlived_its_call_and_reports_it() {
+    let corpus: Value = serde_json::from_str(CORPUS).unwrap();
+    let heard: Arc<std::sync::Mutex<Vec<xript_runtime::UnhandledRejection>>> = Arc::default();
+    let sink_heard = heard.clone();
+    let runtime = create_runtime_from_value(
+        corpus["continuations"]["manifest"].clone(),
+        RuntimeOptions {
+            host_bindings: waiting(),
+            mode: RuntimeMode::Async,
+            on_unhandled_rejection: Some(Arc::new(move |r: &xript_runtime::UnhandledRejection| {
+                sink_heard.lock().unwrap().push(r.clone())
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let returned = pollster::block_on(runtime.execute_async("wait(20).then(function () { while (true) {} }); return 1;"));
+    assert_eq!(returned.unwrap().value, 1);
+    pollster::block_on(runtime.idle());
+    let heard = heard.lock().unwrap();
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert!(heard[0].message.contains("interrupted"), "{:?}", heard[0]);
+    assert_eq!(runtime.execute("1 + 1").unwrap().value, 2);
+}
+
+#[test]
+fn every_runaway_continuation_is_stopped() {
+    continuations_stop(RuntimeMode::Sync);
+}
+
+#[test]
+fn every_runaway_continuation_is_stopped_in_async_mode() {
+    continuations_stop(RuntimeMode::Async);
+}

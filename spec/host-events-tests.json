@@ -8,7 +8,7 @@
 		"Step kinds. `{ execute, expected }`: host code whose value equals `expected`. `{ host, args, expected }`: the host calls its own bus API `host` (`emit`, `declareEvent`, or `cancelOwned`, in each runtime's own casing) with `args`; the result equals `expected` (for `emit`, the list of handler results). `{ host, args, throws }`: as before, but the call must fail with a message containing `throws`.",
 		"In host events mode the built-in bus serves no script: no mod can subscribe to it, since `events` is the host's. Its host-side API (`emit`, `declareEvent`, `cancelOwned`, and in Rust also their tagged and async forms on a runtime, a handle, or a pool) is therefore refused rather than left to answer an empty list that looks like success.",
 		"A manifest `events` catalogue is allowed in host events mode. It documents the host's events, but it is wired to no script-visible bus: the binding is still `events`, in every runtime, and nothing is replaced.",
-		"Not opted in, nothing changes. The not-opted-in case uses the catalogue host, where every runtime installs the built-in bus over the binding. Without a catalogue the outcome already differs by runtime (the Rust and C# runtimes leave such a binding as `events`, the JavaScript runtimes replace it; see `bindings.md`, Built-in Globals), and this corpus does not pin it."
+		"Not opted in, every runtime installs the built-in bus as `events` over a host's `events` binding, with or without a manifest catalogue, and raises `binding-shadows-builtin` once at construction. Before 0.11 the Rust and C# runtimes left the binding in place when the manifest declared no catalogue; they now agree with the JavaScript runtimes."
 	],
 	"mod": { "xript": "0.10", "name": "b", "version": "1.0.0", "entry": { "script": "b.js" } },
 	"hosts": {
@@ -158,6 +158,25 @@
 				{ "execute": "events.on('tick', function () { return 'mod'; }); 'subscribed'", "expected": "subscribed" },
 				{ "host": "emit", "args": ["tick"], "expected": ["mod"] },
 				{ "host": "cancelOwned", "args": ["b"], "expected": 0 }
+			]
+		},
+		{
+			"name": "not opted in and without a catalogue, the built-in bus still replaces an events namespace",
+			"host": "namespace",
+			"hostEvents": false,
+			"deprecations": ["binding-shadows-builtin"],
+			"steps": [
+				{ "execute": "[typeof events.on, typeof events.once, typeof events.declare, typeof events.emit]", "expected": ["function", "function", "function", "function"] },
+				{ "execute": "try { events.on('tick'); } catch (e) { 'not the host binding'; }", "expected": "not the host binding" }
+			]
+		},
+		{
+			"name": "not opted in and without a catalogue, the built-in bus still replaces an events function",
+			"host": "function",
+			"hostEvents": false,
+			"deprecations": ["binding-shadows-builtin"],
+			"steps": [
+				{ "execute": "[typeof events, typeof events.on, typeof events.once]", "expected": ["object", "function", "function"] }
 			]
 		}
 	]

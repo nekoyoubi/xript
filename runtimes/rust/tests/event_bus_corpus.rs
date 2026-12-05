@@ -149,16 +149,22 @@ fn event_bus_corpus_in_async_mode() {
 }
 
 #[test]
-fn an_events_binding_survives_when_no_events_are_declared() {
+fn the_bus_replaces_an_events_binding_even_when_no_events_are_declared() {
     let mut bindings = HostBindings::new();
     bindings.add_function("events", |_| Ok(json!("host binding")));
+    let codes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = codes.clone();
     let rt = create_runtime_from_value(
         json!({ "xript": "0.10", "name": "probe", "bindings": { "events": { "description": "A host binding." } } }),
         RuntimeOptions {
             host_bindings: bindings,
+            on_deprecation: Some(std::sync::Arc::new(move |notice: &xript_runtime::Deprecation| {
+                sink.lock().unwrap().push(notice.code.to_string())
+            })),
             ..Default::default()
         },
     )
     .unwrap();
-    assert_eq!(rt.execute("events()").unwrap().value, json!("host binding"));
+    assert_eq!(rt.execute("[typeof events, typeof events.on]").unwrap().value, json!(["object", "function"]));
+    assert_eq!(*codes.lock().unwrap(), vec!["binding-shadows-builtin".to_string()]);
 }

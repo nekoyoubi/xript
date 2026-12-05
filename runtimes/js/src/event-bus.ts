@@ -4,7 +4,10 @@ import type { CallerContext } from "./caller-context.js";
 import { UNTIMED, type HandlerClock } from "./deprecations.js";
 import { BindingError } from "./errors.js";
 import { EVENT_BUS_KERNEL } from "./event-bus-kernel.js";
+import { deliverHookError, type HookErrorListener } from "./hook-errors.js";
 import { readResult } from "./callbacks.js";
+import { readFromQuickJS, readPrimitive, textOf, readThrown } from "./crossing.js";
+import { crossingSite } from "./crossing-notices.js";
 import { marshalArgsToQuickJS, marshalToQuickJS, safeDispose } from "./marshal.js";
 
 /** One handler's result from a host emit, tagged with the mod that subscribed it. */
@@ -13,15 +16,41 @@ export interface EmitResult {
 	value: unknown;
 }
 
+/** One handler's raw result from a host emit; the receiver owns `value`. */
+export interface EmitHandle {
+	owner: string | null;
+	value: QuickJSHandle;
+}
+
 /** The host's side of the events bus installed in one sandbox. */
 export interface EventBus {
-	emit(eventId: string, args: unknown[]): EmitResult[];
+	/**
+	 * Emits an event and reads each subscriber's result. With `refusePromise`, a result that is a
+	 * promise reads as `undefined` and `refusePromise` hears which mod subscribed the handler.
+	 */
+	emit(eventId: string, args: unknown[], refusePromise?: (owner: string | null) => void): EmitResult[];
+	/** Emits an event and hands back each subscriber's result unread. */
+	emitHandles(eventId: string, args: unknown[]): EmitHandle[];
 	cancelOwned(owner: string | null): number;
 	declare(entry: unknown): unknown;
+	/** Notes the bus as a load of `owner` begins; `rollback` undoes what it adds, `release` keeps it. */
+	checkpoint(owner: string): number;
+	rollback(checkpoint: number): number;
+	release(checkpoint: number): void;
 	dispose(): void;
 }
 
 type Context = QuickJSContext | QuickJSAsyncContext;
+
+/** Whether a handle is a native promise, without running script code. */
+export function isPromise(context: Context, handle: QuickJSHandle): boolean {
+	if (context.typeof(handle) !== "object") return false;
+	const state = context.getPromiseState(handle);
+	if (state.type === "fulfilled" && state.notAPromise) return false;
+	if (state.type === "fulfilled" && state.value !== handle) state.value.dispose();
+	if (state.type === "rejected") state.error.dispose();
+	return true;
+}
 
 /** A per-runtime secret the kernel demands on every host-only call. */
 export function busToken(): string {
@@ -37,7 +66,7 @@ export function busToken(): string {
 
 function unwrap(context: Context, result: { error?: QuickJSHandle; value?: QuickJSHandle }, what: string): QuickJSHandle {
 	if (result.error) {
-		const dumped = context.dump(result.error) as { message?: string } | undefined;
+		const dumped = readThrown(context, result.error) as { message?: string } | undefined;
 		result.error.dispose();
 		throw new Error(`${what}: ${dumped?.message ?? String(dumped)}`);
 	}
@@ -61,6 +90,7 @@ export function installEventBus(
 	caller: CallerContext,
 	clock: HandlerClock = UNTIMED,
 	installGlobal = true,
+	onHookError?: HookErrorListener,
 ): EventBus {
 	const token = busToken();
 	const kernel = unwrap(context, context.evalCode(EVENT_BUS_KERNEL, "xript-event-bus.js"), "event bus kernel");
@@ -78,17 +108,30 @@ export function installEventBus(
 		return current === null ? context.null : context.newString(current);
 	});
 	setFunction(context, host, "enter", (owner) => {
-		const value = owner === undefined ? null : context.dump(owner);
-		caller.enter(typeof value === "string" ? value : null);
+		caller.enter(textOf(context, owner));
 		clock.start(caller.depth);
 	});
 	setFunction(context, host, "leave", () => {
 		clock.stop(caller.depth);
 		caller.leave();
 	});
+	if (onHookError) {
+		const text = (handle: QuickJSHandle | undefined): string | null => textOf(context, handle);
+		setFunction(context, host, "report", (event, owner, name, message, stack) => {
+			deliverHookError(onHookError, {
+				kind: "event",
+				id: text(event) ?? "",
+				phase: null,
+				mod: text(owner),
+				name: text(name) ?? "Error",
+				message: text(message) ?? "",
+				stack: text(stack),
+			});
+		});
+	}
 	setFunction(context, host, "satisfies", (capability) => {
-		const value = capability === undefined ? undefined : context.dump(capability);
-		return typeof value === "string" && grantedSatisfies(granted, value) ? context.true : context.false;
+		const value = textOf(context, capability);
+		return value !== null && grantedSatisfies(granted, value) ? context.true : context.false;
 	});
 
 	const installed = context.callFunction(kernel, context.undefined, host);
@@ -98,9 +141,11 @@ export function installEventBus(
 
 	function callApi(method: string, args: unknown[]): unknown {
 		const handle = callApiHandle(method, args);
-		const value = context.dump(handle);
-		handle.dispose();
-		return value;
+		try {
+			return readFromQuickJS(context, handle);
+		} finally {
+			handle.dispose();
+		}
 	}
 
 	function callApiHandle(method: string, args: unknown[], argListAt = -1): QuickJSHandle {
@@ -117,7 +162,7 @@ export function installEventBus(
 		fn.dispose();
 		for (const handle of handles) safeDispose(context, handle);
 		if (result.error) {
-			const dumped = context.dump(result.error) as { name?: string; message?: string; binding?: string } | undefined;
+			const dumped = readThrown(context, result.error) as { name?: string; message?: string; binding?: string } | undefined;
 			result.error.dispose();
 			const message = dumped?.message ?? String(dumped);
 			if (dumped?.name === "BindingError" && typeof dumped.binding === "string") {
@@ -129,43 +174,64 @@ export function installEventBus(
 		return result.value;
 	}
 
-	/** Reads one result's field on its own, as hook results are read. */
-	function readField(entry: QuickJSHandle, key: string): unknown {
-		const field = context.getProp(entry, key);
+	function emitHandles(eventId: string, args: unknown[]): EmitHandle[] {
+		const results = callApiHandle("emit", [eventId, args], 1);
+		const handles: EmitHandle[] = [];
 		try {
-			return context.typeof(field) === "function" ? undefined : readResult(context, field);
+			const lengthHandle = context.getProp(results, "length");
+			const length = readPrimitive(context, lengthHandle);
+			lengthHandle.dispose();
+			for (let i = 0; i < (typeof length === "number" ? length : 0); i++) {
+				const entry = context.getProp(results, String(i));
+				try {
+					const ownerHandle = context.getProp(entry, "owner");
+					const owner = textOf(context, ownerHandle);
+					ownerHandle.dispose();
+					handles.push({ owner, value: context.getProp(entry, "value") });
+				} finally {
+					entry.dispose();
+				}
+			}
+			return handles;
+		} catch (error) {
+			for (const handle of handles) handle.value.dispose();
+			throw error;
 		} finally {
-			field.dispose();
+			results.dispose();
 		}
 	}
 
 	return {
-		emit(eventId: string, args: unknown[]): EmitResult[] {
-			const results = callApiHandle("emit", [eventId, args], 1);
+		emit(eventId: string, args: unknown[], refusePromise?: (owner: string | null) => void): EmitResult[] {
+			const handles = emitHandles(eventId, args);
 			try {
-				const lengthHandle = context.getProp(results, "length");
-				const length = context.dump(lengthHandle);
-				lengthHandle.dispose();
-				const tagged: EmitResult[] = [];
-				for (let i = 0; i < (typeof length === "number" ? length : 0); i++) {
-					const entry = context.getProp(results, String(i));
-					try {
-						const owner = readField(entry, "owner");
-						tagged.push({ owner: typeof owner === "string" ? owner : null, value: readField(entry, "value") });
-					} finally {
-						entry.dispose();
+				return handles.map(({ owner, value }) => {
+					if (context.typeof(value) === "function") return { owner, value: undefined };
+					if (refusePromise && isPromise(context, value)) {
+						refusePromise(owner);
+						return { owner, value: undefined };
 					}
-				}
-				return tagged;
+					return { owner, value: readResult(context, value, true, crossingSite.event(eventId)) };
+				});
 			} finally {
-				results.dispose();
+				for (const handle of handles) handle.value.dispose();
 			}
 		},
+		emitHandles,
 		cancelOwned(owner: string | null): number {
 			return callApi("cancelOwned", [owner]) as number;
 		},
 		declare(entry: unknown): unknown {
 			return callApi("declare", [entry]);
+		},
+		checkpoint(owner: string): number {
+			return callApi("checkpoint", [owner]) as number;
+		},
+		rollback(checkpoint: number): number {
+			return callApi("rollback", [checkpoint]) as number;
+		},
+		release(checkpoint: number): void {
+			callApi("release", [checkpoint]);
 		},
 		dispose(): void {
 			if (api.alive) api.dispose();

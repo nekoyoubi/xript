@@ -136,12 +136,22 @@ export class CancellationError extends Error {
 
 export class InvokeError extends Error {
 	public readonly export: string;
+	/** What the export threw or rejected with, read without running script, when it failed that way. */
+	public readonly thrown?: ThrownSummary;
 
-	constructor(exportName: string, message: string) {
+	constructor(exportName: string, message: string, thrown?: ThrownSummary) {
 		super(message);
 		this.name = "InvokeError";
 		this.export = exportName;
+		if (thrown) this.thrown = thrown;
 	}
+}
+
+/** A thrown value's `name`, `message`, and `stack`, read as the handler-failure sink reads one. */
+export interface ThrownSummary {
+	name: string;
+	message: string;
+	stack: string | null;
 }
 
 /**

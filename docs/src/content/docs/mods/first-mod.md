@@ -34,7 +34,7 @@ Make a folder anywhere and create these two files in it.
 
 ```json
 {
-	"$schema": "https://xript.dev/schema/mod-manifest/v0.9.json",
+	"$schema": "https://xript.dev/schema/mod-manifest/v0.11.json",
 	"xript": "0.9",
 	"name": "hello-mod",
 	"version": "1.0.0",

@@ -63,6 +63,9 @@ public class DeprecationCorpusTests
                 n.GetProperty("replacement").GetString()!))
             .ToList();
         var runtimes = entry.TryGetProperty("runtimes", out var count) ? count.GetInt32() : 1;
+        ExportRefPolicy? exportRefs = entry.TryGetProperty("exportRefs", out var policy)
+            ? policy.GetString() == "throw" ? ExportRefPolicy.Throw : ExportRefPolicy.Report
+            : null;
 
         for (var i = 0; i < runtimes; i++)
         {
@@ -70,8 +73,18 @@ public class DeprecationCorpusTests
             using var rt = XriptRuntime.Create(manifest, new RuntimeOptions
             {
                 HostBindings = Provide(entry.GetProperty("provided")),
+                ExportRefs = exportRefs,
                 OnDeprecation = notices.Add,
             });
+            if (entry.TryGetProperty("mods", out var mods))
+            {
+                foreach (var mod in mods.EnumerateArray())
+                {
+                    var sources = mod.GetProperty("sources").EnumerateObject()
+                        .ToDictionary(p => p.Name, p => p.Value.GetString()!);
+                    rt.LoadMod(mod.GetProperty("manifest").GetRawText(), sources);
+                }
+            }
             Assert.Equal(expected, notices);
         }
     }
@@ -123,5 +136,28 @@ public class DeprecationDefaultTests
         var lines = captured.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
         var expected = "xript: host bindings replaced by a built-in global of the same name, which mods see instead: hooks (binding-shadows-builtin). Rename the binding or move it under a namespace.";
         Assert.Equal([expected, expected], lines);
+    }
+
+    [Fact]
+    public void An_Unset_Export_Reference_Policy_Warns_Once_On_Console_Error()
+    {
+        var manifest = """{ "xript": "0.10", "name": "h", "slots": [{ "id": "tick", "accepts": ["application/x-xript-hook"], "multiple": true }] }""";
+        var original = Console.Error;
+        var captured = new StringWriter();
+        Console.SetError(captured);
+        try
+        {
+            using var rt = XriptRuntime.Create(manifest);
+            foreach (var name in new[] { "mod-a", "mod-b" })
+                rt.LoadMod($$"""{ "xript": "0.10", "name": "{{name}}", "version": "1.0.0", "fills": { "tick": [{ "handler": "onGone" }] } }""");
+        }
+        finally
+        {
+            Console.SetError(original);
+        }
+
+        var line = Assert.Single(captured.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
+        Assert.StartsWith("xript: mod \"mod-a\" names export \"onGone\"", line);
+        Assert.Contains("(unchecked-export-ref). Set the export reference policy (exportRefs, export_refs, ExportRefs)", line);
     }
 }

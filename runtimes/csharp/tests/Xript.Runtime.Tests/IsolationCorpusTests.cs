@@ -103,7 +103,16 @@ public class IsolationCorpusTests
             }
             else if (step.TryGetProperty("invoke", out var export))
             {
-                var value = rt.InvokeModExport(step.GetProperty("mod").GetString()!, export.GetString()!, []);
+                Func<JsonElement> invoke = step.TryGetProperty("mod", out var mod)
+                    ? () => rt.InvokeModExport(mod.GetString()!, export.GetString()!, [])
+                    : () => rt.InvokeExport(export.GetString()!, []);
+                if (step.TryGetProperty("throws", out var invokeThrows))
+                {
+                    var failure = Assert.ThrowsAny<Exception>(() => invoke());
+                    Assert.True(failure.Message.Contains(invokeThrows.GetString()!), $"{label}: {failure.Message}");
+                    continue;
+                }
+                var value = invoke();
                 if (step.TryGetProperty("logs", out var expectedLogs))
                     Assert.True(Canonical(expectedLogs) == JsonSerializer.Serialize(logs), $"{label}: {JsonSerializer.Serialize(logs)}");
                 else
@@ -116,7 +125,33 @@ public class IsolationCorpusTests
             }
             else if (step.TryGetProperty("execute", out var source))
             {
+                if (step.TryGetProperty("throws", out var executeThrows))
+                {
+                    var failure = Assert.ThrowsAny<Exception>(() => rt.Execute(source.GetString()!));
+                    Assert.True(failure.Message.Contains(executeThrows.GetString()!), $"{label}: {failure.Message}");
+                    continue;
+                }
                 var value = rt.Execute(source.GetString()!).Value;
+                Assert.True(Canonical(step.GetProperty("expected")) == Canonical(value), $"{label}: {Canonical(value)}");
+            }
+            else if (step.TryGetProperty("fireAsync", out var slowHook))
+            {
+                var results = rt.FireHookAsync(slowHook.GetString()!, new FireHookOptions { Data = step.GetProperty("data") }).GetAwaiter().GetResult();
+                Assert.True(Canonical(step.GetProperty("expected")) == JsonSerializer.Serialize(results), $"{label}: {JsonSerializer.Serialize(results)}");
+            }
+            else if (step.TryGetProperty("invokeAsync", out var slowExport))
+            {
+                var value = rt.InvokeModExport(step.GetProperty("mod").GetString()!, slowExport.GetString()!, []);
+                Assert.True(Canonical(step.GetProperty("expected")) == Canonical(value), $"{label}: {Canonical(value)}");
+            }
+            else if (step.TryGetProperty("emitAsync", out var slowEvent))
+            {
+                var results = rt.EmitAsync(slowEvent.GetString()!, new FireHookOptions { Data = step.GetProperty("payload") }).GetAwaiter().GetResult();
+                Assert.True(Canonical(step.GetProperty("expected")) == JsonSerializer.Serialize(results), $"{label}: {JsonSerializer.Serialize(results)}");
+            }
+            else if (step.TryGetProperty("executeAsync", out var body))
+            {
+                var value = rt.Execute($"(async function () {{ {body.GetString()}\n}})()").Value;
                 Assert.True(Canonical(step.GetProperty("expected")) == Canonical(value), $"{label}: {Canonical(value)}");
             }
             else

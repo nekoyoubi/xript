@@ -1,18 +1,69 @@
 {
-	"description": "Conformance corpus for load-time mod diagnostics and the entry error policy. Every case loads `mod` against `host` with `sources` as the host-supplied fragment and entry sources, under `entryErrors` (default 'throw'). A case expects either `error` (loading throws; the code maps to each runtime's typed error, and the message mentions every string in `mentions`) or `diagnostics` (loading succeeds; `ModInstance.diagnostics` holds exactly these, in order, each matching on every field the case lists, and every diagnostic names the mod). `bindingField`, when present, asserts a fragment's binding carries a host-defined extension field through untouched. Error codes: 'missing-entry-script' is MissingEntryScriptError (a subtype of the mod entry error); 'entry-failed' is the mod entry error.",
+	"description": "Conformance corpus for load-time mod diagnostics, the entry error policy, and the export reference policy. Every case loads `mod` against `host` with `sources` as the host-supplied fragment and entry sources, under `entryErrors` (default 'throw') and `exportRefs` (absent means unset). The host supplies no binding functions, so its declared bindings install as stubs. A case expects either `error` (loading throws; the code maps to each runtime's typed error, and the message mentions every string in `mentions`) or `diagnostics` (loading succeeds; `ModInstance.diagnostics` holds exactly these, in order, each matching on every field the case lists, and every diagnostic names the mod). `exports`, when present, is exactly the loaded mod's `ModInstance.exports`, in order. `bindingField`, when present, asserts a fragment's binding carries a host-defined extension field through untouched. `capabilities`, when present, is what the host grants (absent grants nothing). `data`, when present, is exactly the loaded mod's `ModInstance.data`: its data fills keyed by slot id, each fill verbatim and in order. `fragments`, when present, is exactly the ids of the loaded mod's fragments, in order. `before`, when present, is a mod (`mod`, with its own `sources`) loaded on the same runtime first, under the same policies, which must load. `after`, when present, runs on the same runtime once loading has returned or thrown: `{ fire, expect }` is a host hook fire with no payload whose results equal `expect`, `{ emit, expect }` a host emit with no payload, `{ eval, expect }` runs `eval` as host code no mod owns and compares its value as JSON, and `{ invoke, throws: true }` invokes the export through the entry point that names no mod, which must fail; a refused load leaves none of the handlers, subscriptions, event declarations, namespace claims, or exports its entry added, and an earlier mod of the same name keeps everything it held, including a declaration the refused entry revised. Error codes: 'missing-entry-script' is MissingEntryScriptError (a subtype of the mod entry error); 'entry-failed' and 'missing-export' are the mod entry error; 'commonjs-detected' is the CommonJS error; 'manifest-validation' is the mod manifest validation error. A diagnostic's `lines` compares as an array of numbers.",
 	"host": {
 		"xript": "0.9",
 		"name": "host",
+		"bindings": {
+			"timing": { "description": "A host binding a mod entry must not redeclare." },
+			"table": { "description": "Another host binding." }
+		},
 		"slots": [
-			{ "id": "panel", "accepts": ["text/html", "application/jsml+json"], "multiple": true }
-		]
+			{ "id": "panel", "accepts": ["text/html", "application/jsml+json"], "multiple": true },
+			{ "id": "tick", "accepts": ["application/x-xript-hook"], "multiple": true },
+			{ "id": "actions", "accepts": ["application/x-xript-command"], "multiple": true },
+			{ "id": "settings", "accepts": ["application/json"], "capability": "x.data", "multiple": true },
+			{ "id": "presets", "accepts": ["application/json"], "multiple": true },
+			{ "id": "secure-panel", "accepts": ["text/html"], "capability": "x.panel", "multiple": true }
+		],
+		"events": [{ "id": "ping", "description": "A host event mods subscribe to." }]
 	},
 	"cases": [
+		{
+			"name": "a data fill to a slot whose capability is not granted is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "fills": { "settings": [{ "theme": "dark" }] } },
+			"sources": {},
+			"error": "manifest-validation",
+			"mentions": ["settings", "x.data"]
+		},
+		{
+			"name": "a granted data fill lands in data, keyed by slot id",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "fills": { "settings": [{ "theme": "dark" }, { "theme": "light" }] } },
+			"capabilities": ["x.data"],
+			"sources": {},
+			"diagnostics": [],
+			"data": { "settings": [{ "theme": "dark" }, { "theme": "light" }] },
+			"fragments": []
+		},
+		{
+			"name": "a data fill never becomes a fragment, even carrying half of a fragment's shape",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "fills": { "presets": [{ "format": "text/html" }, { "source": "<p>x</p>" }, { "format": "text/html", "source": 3 }] } },
+			"sources": {},
+			"diagnostics": [],
+			"data": { "presets": [{ "format": "text/html" }, { "source": "<p>x</p>" }, { "format": "text/html", "source": 3 }] },
+			"fragments": []
+		},
+		{
+			"name": "a fragment fill to a slot whose capability is not granted is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "fills": { "secure-panel": [{ "format": "text/html", "source": "<p>x</p>", "inline": true }] } },
+			"sources": {},
+			"error": "manifest-validation",
+			"mentions": ["secure-panel", "x.panel"]
+		},
+		{
+			"name": "a granted fragment fill is a fragment, not data",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "fills": { "secure-panel": [{ "format": "text/html", "source": "<p>x</p>", "inline": true }] } },
+			"capabilities": ["x.panel"],
+			"sources": {},
+			"diagnostics": [],
+			"data": {},
+			"fragments": ["secure-panel-fill-0"]
+		},
 		{
 			"name": "a supplied entry script runs and raises nothing",
 			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
 			"sources": { "main.js": "var loaded = true;" },
-			"diagnostics": []
+			"diagnostics": [],
+			"exports": []
 		},
 		{
 			"name": "an empty entry script is supplied, not missing",
@@ -204,6 +255,543 @@
 			"sources": {},
 			"diagnostics": [],
 			"bindingField": { "fragmentId": "panel-fill-0", "binding": "hp", "field": "transform", "value": "percent" }
+		},
+		{
+			"name": "exports lists what the entry registered, in registration order",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "xript.exports.register('second', function () {}); xript.exports.register('first', function () {});" },
+			"diagnostics": [],
+			"exports": ["second", "first"]
+		},
+		{
+			"name": "a mod without an entry registers no exports",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0" },
+			"sources": {},
+			"diagnostics": [],
+			"exports": []
+		},
+		{
+			"name": "under the report policy exports holds what registered before the entry threw",
+			"entryErrors": "report",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "xript.exports.register('early', function () {}); throw new Error('boom'); xript.exports.register('late', function () {});" },
+			"diagnostics": [
+				{ "code": "entry-failed", "severity": "error", "script": "main.js" }
+			],
+			"exports": ["early"]
+		},
+		{
+			"name": "every export a fill names is registered, so the report policy finds nothing",
+			"exportRefs": "report",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js",
+				"fills": {
+					"panel": [{ "format": "text/html", "source": "<button id=\"a\">a</button>", "inline": true, "handlers": [{ "selector": "#a", "on": "click", "handler": "onA" }] }],
+					"tick": [{ "handler": "onTick" }],
+					"actions": [{ "id": "go", "handler": "doGo" }]
+				}
+			},
+			"sources": { "main.js": "xript.exports.register('onA', function () {}); xript.exports.register('onTick', function () {}); xript.exports.register('doGo', function () {});" },
+			"diagnostics": [],
+			"exports": ["onA", "onTick", "doGo"]
+		},
+		{
+			"name": "under the report policy each dangling export reference is a missing-export diagnostic: fragments, then hooks, then commands",
+			"exportRefs": "report",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js",
+				"fills": {
+					"actions": [{ "id": "go", "handler": "doGo" }, { "id": "stop", "handler": "doStop" }],
+					"tick": [{ "handler": "onTickk" }],
+					"panel": [{ "format": "text/html", "source": "<button id=\"a\">a</button><button id=\"b\">b</button>", "inline": true, "handlers": [{ "selector": "#a", "on": "click", "handler": "onA" }, { "selector": "#b", "on": "click", "handler": "onTypo" }] }]
+				}
+			},
+			"sources": { "main.js": "xript.exports.register('onA', function () {}); xript.exports.register('doGo', function () {});" },
+			"diagnostics": [
+				{ "code": "missing-export", "severity": "error", "slot": "panel", "fragmentId": "panel-fill-0", "field": "handlers", "export": "onTypo" },
+				{ "code": "missing-export", "severity": "error", "slot": "tick", "field": "handler", "export": "onTickk" },
+				{ "code": "missing-export", "severity": "error", "slot": "actions", "field": "handler", "export": "doStop" }
+			],
+			"exports": ["onA", "doGo"]
+		},
+		{
+			"name": "under the throw policy a dangling export reference refuses the mod, naming it and every missing export",
+			"exportRefs": "throw",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js",
+				"fills": {
+					"actions": [{ "id": "go", "handler": "doGo" }, { "id": "stop", "handler": "doStop" }],
+					"tick": [{ "handler": "onTickk" }],
+					"panel": [{ "format": "text/html", "source": "<button id=\"a\">a</button><button id=\"b\">b</button>", "inline": true, "handlers": [{ "selector": "#a", "on": "click", "handler": "onA" }, { "selector": "#b", "on": "click", "handler": "onTypo" }] }]
+				}
+			},
+			"sources": { "main.js": "xript.exports.register('onA', function () {}); xript.exports.register('doGo', function () {});" },
+			"error": "missing-export",
+			"mentions": ["mod-a", "onTypo", "onTickk", "doStop"]
+		},
+		{
+			"name": "under the throw policy a mod whose references all resolve loads",
+			"exportRefs": "throw",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js",
+				"fills": {
+					"tick": [{ "handler": "onTick" }],
+					"actions": [{ "id": "go", "handler": "doGo" }]
+				}
+			},
+			"sources": { "main.js": "xript.exports.register('onTick', function () {}); xript.exports.register('doGo', function () {});" },
+			"diagnostics": [],
+			"exports": ["onTick", "doGo"]
+		},
+		{
+			"name": "with the export reference policy unset a dangling reference loads with no diagnostic",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js",
+				"fills": { "tick": [{ "handler": "onTickk" }] }
+			},
+			"sources": { "main.js": "xript.exports.register('onTick', function () {});" },
+			"diagnostics": [],
+			"exports": ["onTick"]
+		},
+		{
+			"name": "a handler under the deprecated events alias is checked too",
+			"exportRefs": "report",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0",
+				"fills": {
+					"panel": [{ "format": "text/html", "source": "<button id=\"a\">a</button>", "inline": true, "events": [{ "selector": "#a", "on": "click", "handler": "onGone" }] }]
+				}
+			},
+			"sources": {},
+			"diagnostics": [
+				{ "code": "deprecated-events-alias", "severity": "warning", "fragmentId": "panel-fill-0", "field": "events" },
+				{ "code": "missing-export", "severity": "error", "slot": "panel", "fragmentId": "panel-fill-0", "field": "events", "export": "onGone" }
+			],
+			"exports": []
+		},
+		{
+			"name": "when both handlers and events are present only handlers is checked, since handlers wins",
+			"exportRefs": "report",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js",
+				"fills": {
+					"panel": [{ "format": "text/html", "source": "<button id=\"a\">a</button>", "inline": true, "handlers": [{ "selector": "#a", "on": "click", "handler": "onA" }], "events": [{ "selector": "#a", "on": "click", "handler": "onB" }] }]
+				}
+			},
+			"sources": { "main.js": "xript.exports.register('onA', function () {});" },
+			"diagnostics": [
+				{ "code": "deprecated-events-alias", "severity": "warning", "fragmentId": "panel-fill-0", "field": "events" }
+			]
+		},
+		{
+			"name": "a handler on the deprecated fragments surface is checked too",
+			"exportRefs": "report",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0",
+				"fragments": [
+					{ "id": "card", "slot": "panel", "format": "text/html", "source": "<button id=\"a\">a</button>", "inline": true, "handlers": [{ "selector": "#a", "on": "click", "handler": "onGone" }] }
+				]
+			},
+			"sources": {},
+			"diagnostics": [
+				{ "code": "missing-export", "severity": "error", "slot": "panel", "fragmentId": "card", "field": "handlers", "export": "onGone" }
+			]
+		},
+		{
+			"name": "the same missing export named twice is reported once per reference",
+			"exportRefs": "report",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0",
+				"fills": {
+					"tick": [{ "handler": "onGone" }],
+					"actions": [{ "id": "go", "handler": "onGone" }]
+				}
+			},
+			"sources": {},
+			"diagnostics": [
+				{ "code": "missing-export", "severity": "error", "slot": "tick", "field": "handler", "export": "onGone" },
+				{ "code": "missing-export", "severity": "error", "slot": "actions", "field": "handler", "export": "onGone" }
+			]
+		},
+		{
+			"name": "export references are not checked when the entry did not run",
+			"entryErrors": "report",
+			"exportRefs": "throw",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js",
+				"fills": { "tick": [{ "handler": "onTick" }] }
+			},
+			"sources": { "main.js": "throw new Error('boom'); xript.exports.register('onTick', function () {});" },
+			"diagnostics": [
+				{ "code": "entry-failed", "severity": "error", "script": "main.js" }
+			],
+			"exports": []
+		},
+		{
+			"name": "export references are not checked when an entry script is missing",
+			"entryErrors": "report",
+			"exportRefs": "report",
+			"mod": {
+				"xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js",
+				"fills": { "tick": [{ "handler": "onTick" }] }
+			},
+			"sources": {},
+			"diagnostics": [
+				{ "code": "missing-entry-script", "severity": "error", "script": "main.js" }
+			],
+			"exports": []
+		},
+		{
+			"name": "a top-level function declared twice is a duplicate-declaration warning",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "function pick() { return 1; }\nfunction pick() { return 2; }" },
+			"diagnostics": [
+				{ "code": "duplicate-declaration", "severity": "warning", "script": "main.js", "name": "pick", "lines": [1, 2] }
+			]
+		},
+		{
+			"name": "each duplicated name is one diagnostic, in order of first declaration",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "function b() {}\nfunction a() {}\nfunction b() {}\nfunction a() {}\nfunction b() {}" },
+			"diagnostics": [
+				{ "code": "duplicate-declaration", "severity": "warning", "script": "main.js", "name": "b", "lines": [1, 3, 5] },
+				{ "code": "duplicate-declaration", "severity": "warning", "script": "main.js", "name": "a", "lines": [2, 4] }
+			]
+		},
+		{
+			"name": "a minified one-line entry still reports its duplicate",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "function a(){return 1}function b(){return a()}var c=b();function a(){return 2}" },
+			"diagnostics": [
+				{ "code": "duplicate-declaration", "severity": "warning", "script": "main.js", "name": "a", "lines": [1, 1] }
+			]
+		},
+		{
+			"name": "the same name declared inside a function is not a top-level duplicate",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "function outer() { function pick() {} function pick() {} return pick; }\nouter();\nfunction pick() {}" },
+			"diagnostics": []
+		},
+		{
+			"name": "the same name declared inside a block is not a top-level duplicate",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "if (true) { function pick() {} }\n{ function pick() {} }\nfunction pick() {}" },
+			"diagnostics": []
+		},
+		{
+			"name": "a named function expression is not a declaration",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var f = function pick() {};\n(function pick() {})();\nvar g = !function pick() {};\nvar h = 1, i = function pick() {};\nfunction pick() {}" },
+			"diagnostics": []
+		},
+		{
+			"name": "declarations inside strings, comments, templates, and regex literals do not count",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var s = 'function pick() {}';\nvar d = \"function pick() {} \\\" function pick() {}\";\n// function pick() {}\n/* function pick() {}\n function pick() {} */\nvar t = `function pick() {} ${ '}' + `function pick() {}` } function pick() {}`;\nvar r = /function pick\\(\\) \\{\\}/;\nvar k = /[}/]function pick/;\nfunction pick() {}" },
+			"diagnostics": []
+		},
+		{
+			"name": "a slash after a value is division, and line numbers survive it",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var a = 4 / 2\nfunction pick() {}\nvar b = a / 2 / 1; function pick() {}\nvar c = (a) / 2; function pick() { return c; }" },
+			"diagnostics": [
+				{ "code": "duplicate-declaration", "severity": "warning", "script": "main.js", "name": "pick", "lines": [2, 3, 4] }
+			]
+		},
+		{
+			"name": "a slash after a block or an operator keyword starts a regex",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "if (true) {}\n/function pick\\(\\) \\{\\}/.test('x');\nvar t = typeof /function pick\\(\\) \\{\\}/;\nfunction pick() {}" },
+			"diagnostics": []
+		},
+		{
+			"name": "async and generator declarations count as declarations",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "async function run() {}\nfunction* run() {}" },
+			"diagnostics": [
+				{ "code": "duplicate-declaration", "severity": "warning", "script": "main.js", "name": "run", "lines": [1, 2] }
+			]
+		},
+		{
+			"name": "methods and getters are not top-level declarations",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var o = { pick() { return 1; }, get pick2() { return 2; } };\nclass K { pick() {} }\nfunction pick() {}" },
+			"diagnostics": []
+		},
+		{
+			"name": "each entry script is scanned on its own and names itself",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": ["a.js", "b.js"] },
+			"sources": { "a.js": "function pick() {}", "b.js": "function pick() {}\nfunction pick() {}" },
+			"diagnostics": [
+				{ "code": "duplicate-declaration", "severity": "warning", "script": "b.js", "name": "pick", "lines": [1, 2] }
+			]
+		},
+		{
+			"name": "a top-level var over a binding root is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var timing = 3;" },
+			"error": "entry-failed",
+			"mentions": ["timing", "read-only"]
+		},
+		{
+			"name": "a var over a binding root is refused anywhere on the line",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var list = { push: function () {} }; list.push(0); var table = []; table.push(1);" },
+			"error": "entry-failed",
+			"mentions": ["table", "read-only"]
+		},
+		{
+			"name": "a var over a binding root inside a top-level block is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "if (true) { var timing = 1; }" },
+			"error": "entry-failed",
+			"mentions": ["timing", "read-only"]
+		},
+		{
+			"name": "a top-level var over console is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var console = 3;" },
+			"error": "entry-failed",
+			"mentions": ["'console' is a runtime global and is read-only"]
+		},
+		{
+			"name": "a top-level var over events is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var events = 3;" },
+			"error": "entry-failed",
+			"mentions": ["'events' is a runtime global and is read-only"]
+		},
+		{
+			"name": "a top-level var over xript is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var xript = 3;" },
+			"error": "entry-failed",
+			"mentions": ["'xript' is a runtime global and is read-only"]
+		},
+		{
+			"name": "a top-level var over hooks is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var hooks = 3;" },
+			"error": "entry-failed",
+			"mentions": ["'hooks' is a runtime global and is read-only"]
+		},
+		{
+			"name": "a top-level var declaring console without assigning it loads",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var console;" },
+			"diagnostics": []
+		},
+		{
+			"name": "a var over a binding root later in a declaration list is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var a = [1, 2], timing = 2;" },
+			"error": "entry-failed",
+			"mentions": ["timing", "read-only"]
+		},
+		{
+			"name": "a destructured var over a binding root is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var { other, timing } = { other: 1, timing: 2 };" },
+			"error": "entry-failed",
+			"mentions": ["timing", "read-only"]
+		},
+		{
+			"name": "a for-of var over a binding root is refused",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "for (var timing of [1]) {}" },
+			"error": "entry-failed",
+			"mentions": ["timing", "read-only"]
+		},
+		{
+			"name": "under the report policy a var over a binding root is an entry-failed diagnostic",
+			"entryErrors": "report",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var timing = 3;" },
+			"diagnostics": [
+				{ "code": "entry-failed", "severity": "error", "script": "main.js" }
+			]
+		},
+		{
+			"name": "a var named like a binding root inside a function, a property, or a string is fine",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "function f() { var timing = 1; return timing; }\nf();\nif (true) { var g = function () { var table = 1; return table; }; g(); }\nvar o = { timing: 1, table: [] }; o.timing = 2;\nvar s = 'var timing = 1';" },
+			"diagnostics": []
+		},
+		{
+			"name": "a member call named require is not CommonJS",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var quest = { require: function (x) { return x; } };\nquest.require('a');\nquest?.require('b');\nquest. require('c');\nquest\n\t.require('d');" },
+			"diagnostics": []
+		},
+		{
+			"name": "a bare require call is refused as CommonJS",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var fs = require('fs');" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "CommonJS words inside strings and comments are not CommonJS",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var s = 'require(\"fs\")'; // require('fs')\n/* module.exports = 1; exports.a = 2; */\nvar t = \"module.exports\";\nvar u = `exports.b = ${1}`;" },
+			"diagnostics": []
+		},
+		{
+			"name": "reading exports.x is not CommonJS",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var exports = { a: 1 };\nvar read = exports.a;\nvar same = exports.a == 1;\nvar box = { exports: exports };\nbox.exports.a = 2;" },
+			"diagnostics": []
+		},
+		{
+			"name": "an assignment to exports.x is refused as CommonJS",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "exports.a = 1;" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "an assignment to exports[key] is refused as CommonJS",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "exports['a'] = 1;" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "a double quote inside a regex literal does not hide module.exports",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var r = /\"/g; module.exports = r;" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "a single quote inside a regex literal does not hide an exports assignment",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var r = /'/; exports.x = 1;" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "a slash and a quote inside a regex character class do not hide module.exports",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var r = /[/\"]/; module.exports = r;" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "a backtick inside a regex literal after return does not hide module.exports",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "function f(s) { return /`/.test(s); } module.exports = f;" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "a require call inside a template substitution is refused as CommonJS",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var s = `${require('fs')}`;" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "a require call inside a nested template substitution is refused as CommonJS",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var s = `a ${ `b ${ { k: require('fs') }.k } c` } d`;" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "a closing brace inside a string in a substitution does not end it early",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var s = `${ '}' + require('x') }`;" },
+			"error": "commonjs-detected"
+		},
+		{
+			"name": "division is not mistaken for a regex literal",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var total = 4, a = 4, b = 2, c = 1, arr = [6];\nvar half = total / 2; var s = 'module.exports';\nvar q = a / b / c; // require('fs')\nvar x = (a) / 2, y = arr[0] / 3, z = `${a}` / 2;" },
+			"diagnostics": []
+		},
+		{
+			"name": "CommonJS words in template text and regex literals load",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "var x = 1;\nvar s = `module.exports ${x} require('fs')`;\nvar r = /module.exports/, t = /require\\(/;" },
+			"diagnostics": []
+		},
+		{
+			"name": "a mod refused for a missing export leaves no handler, subscription, or export behind",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js", "fills": { "tick": [{ "handler": "onGone" }] } },
+			"sources": { "main.js": "hooks.tick(function () { return 'left behind'; }); events.on('ping', function () { return 'left behind'; }); xript.exports.register('kept', function () { return 'left behind'; });" },
+			"exportRefs": "throw",
+			"error": "missing-export",
+			"mentions": ["onGone"],
+			"after": [
+				{ "fire": "tick", "expect": [] },
+				{ "emit": "ping", "expect": [] },
+				{ "invoke": "kept", "throws": true }
+			]
+		},
+		{
+			"name": "a mod whose entry throws leaves no handler, subscription, or export behind",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "hooks.tick(function () { return 'left behind'; }); events.on('ping', function () { return 'left behind'; }); xript.exports.register('kept', function () { return 'left behind'; }); throw new Error('late');" },
+			"error": "entry-failed",
+			"mentions": ["late"],
+			"after": [
+				{ "fire": "tick", "expect": [] },
+				{ "emit": "ping", "expect": [] },
+				{ "invoke": "kept", "throws": true }
+			]
+		},
+		{
+			"name": "a mod refused for a missing export while a same-name mod is live takes back only its own bus state",
+			"before": {
+				"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+				"sources": { "main.js": "events.on('ping', function () { return 'live'; }); events.declare({ id: 'kept.ready', description: 'live' }); events.claim('kept');" }
+			},
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js", "fills": { "tick": [{ "handler": "onGone" }] } },
+			"sources": { "main.js": "events.on('ping', function () { return 'left behind'; }); events.declare({ id: 'gone.ready', description: 'refused' }); events.declare({ id: 'kept.ready', description: 'refused' }); events.claim('gone');" },
+			"capabilities": ["events.declare", "events.claim"],
+			"exportRefs": "throw",
+			"error": "missing-export",
+			"mentions": ["onGone"],
+			"after": [
+				{ "emit": "ping", "expect": ["live"] },
+				{ "eval": "events.describe('gone.ready')", "expect": null },
+				{ "eval": "events.describe('kept.ready').description", "expect": "live" },
+				{ "eval": "events.namespaces()", "expect": [{ "prefix": "kept", "owner": "mod-a" }] },
+				{ "eval": "events.ownerOf('gone.ready')", "expect": null }
+			]
+		},
+		{
+			"name": "a mod whose entry throws while a same-name mod is live takes back only its own bus state",
+			"before": {
+				"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+				"sources": { "main.js": "events.on('ping', function () { return 'live'; }); events.declare({ id: 'kept.ready', description: 'live' }); events.claim('kept');" }
+			},
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "events.on('ping', function () { return 'left behind'; }); events.declare({ id: 'gone.ready', description: 'refused' }); events.declare({ id: 'kept.ready', description: 'refused' }); events.claim('gone'); throw new Error('late');" },
+			"capabilities": ["events.declare", "events.claim"],
+			"error": "entry-failed",
+			"mentions": ["late"],
+			"after": [
+				{ "emit": "ping", "expect": ["live"] },
+				{ "eval": "events.describe('gone.ready')", "expect": null },
+				{ "eval": "events.describe('kept.ready').description", "expect": "live" },
+				{ "eval": "events.namespaces()", "expect": [{ "prefix": "kept", "owner": "mod-a" }] },
+				{ "eval": "events.ownerOf('gone.ready')", "expect": null }
+			]
+		},
+		{
+			"name": "a refused mod with no same-name mod live leaves no declaration or claim behind",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js" },
+			"sources": { "main.js": "events.declare({ id: 'gone.ready', description: 'refused' }); events.claim('gone'); events.on('gone.ready', function () { return 'left behind'; }); throw new Error('late');" },
+			"capabilities": ["events.declare", "events.claim"],
+			"error": "entry-failed",
+			"mentions": ["late"],
+			"after": [
+				{ "eval": "events.describe('gone.ready')", "expect": null },
+				{ "eval": "events.namespaces()", "expect": [] },
+				{ "eval": "events.listenerCount()", "expect": 0 }
+			]
+		},
+		{
+			"name": "an export an entry's continuation registers is the mod's own before the load returns",
+			"mod": { "xript": "0.9", "name": "mod-a", "version": "1.0.0", "entry": "main.js", "fills": { "tick": [{ "handler": "onStep" }] } },
+			"sources": { "main.js": "Promise.resolve().then(function () { xript.exports.register('onStep', function () { return 'stepped'; }); });\n0;" },
+			"exportRefs": "throw",
+			"diagnostics": [],
+			"exports": ["onStep"],
+			"after": [{ "fire": "tick", "expect": ["stepped"] }]
 		}
 	]
 }

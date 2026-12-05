@@ -454,6 +454,14 @@ The JSON is canonical so every runtime writes the same bytes: compact, `JSON.str
 
 A void node (`children: "none"`) defaults to `bindTo: "value"`. Everything else defaults to `"children"`. `xript validate` errors (`bind-target-undeclared`) if a node's `bindTo` names a prop the node does not declare.
 
+A value bound into a prop keeps its JSON type when the prop asks for it. When the prop has the inert `text` sink, declares a `type` that leaves out `"string"`, and the bound value matches that type, the prop receives the value itself: an array-typed `cards` gets the array, a number-typed `ratio` gets `0.62`. Every other case writes the value rendered as a string, the same text a `bindTo: "children"` node would show:
+
+- a prop whose `type` admits `"string"`, or declares no `type`, gets the string (`7` becomes `"7"`)
+- a prop with any other sink gets the string, because a sink sanitizes strings
+- a value that does not match the declared type gets its string with no diagnostic (`"abc"` into a number prop is `"abc"`, an object into an array prop is `"[object Object]"`)
+
+A bound object keeps no `__proto__`, `constructor`, or `prototype` key at any depth, the same as an authored prop.
+
 `data-if` never prunes the tree. It evaluates the expression and reports the result in `visibility`; the host decides what "hidden" means for its renderer. Fragments stay inert.
 
 ## Node References

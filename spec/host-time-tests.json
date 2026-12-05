@@ -1,0 +1,119 @@
+{
+	"description": "Conformance corpus for counting host time against `timeout_ms`. Every runtime runs each case the same way: create a runtime from `base` with the case's `countHostTime` option (JS/Node `countHostTime`, Rust `RuntimeOptions::host_time` with `false` as `HostTime::Excluded`, C# `RuntimeOptions.CountHostTime`), supplying the bindings below, then run the case. Host time is the time a call spends inside a synchronous host binding, less the script that binding calls back into, plus the time an async call spends parked on an async binding's promise. With the option on (the default) all of it counts, as wall-clock time always has; with it off, none of it does, and only the script's own running time spends the budget. A script that never stops is stopped either way.",
+	"notes": [
+		"`work(ms)` is a synchronous binding that keeps the host busy for `ms` milliseconds before returning null. `call(fn)` is a synchronous binding that calls the callback it is given and returns what it returned. `wait(ms)` is an async binding that resolves to null after `ms` milliseconds. `settle(fn)` is a synchronous binding that retains the callback it is given, calls it the way a host calls a retained callback that may return a promise, waits inside the binding for that call to settle, and returns what it settled to.",
+		"`requires: \"settle\"` marks a case that uses `settle`. A runtime with no way for a synchronous binding to wait on a retained callback's async call skips it.",
+		"A case with `script` runs it through the runtime's synchronous `execute`. A case with `source` loads a mod whose entry is that source, then invokes its export `go` through the async owned-export invoke. With `module: true` the entry is an ES module (`entry: { script: 'main.js', format: 'module' }`) loaded through the runtime's async mod load, and its named export `go` is the one invoked.",
+		"`expect` is either `{ value }`, the call's result, or `\"limit\"`, the runtime's execution-limit error naming `timeout_ms`.",
+		"`requires: \"pending\"` marks a case whose `wait` must hand script a genuinely pending promise: `@xriptjs/runtime`'s async sandbox, `@xriptjs/runtime-node`, and Rust's `RuntimeMode::Async`. The others skip it.",
+		"Node's `vm` timeout is a watchdog that cannot be paused or moved, and it stops host code running inside the script along with the script, so `@xriptjs/runtime-node` cannot leave out synchronous host time; it skips the cases marked `sync: true` with `countHostTime: false`. It never counts time parked on a host promise, with the option on or off, so it skips the pending case that expects parked time to count. By default its timeout bounds only the synchronous part of a call, so a continuation that resumes after an await runs outside any budget (`spec/execution.md`, Continuations), and its default runner skips the case marked `continuation: true`; a child-process test runs that case with `budgetContinuations: true`."
+	],
+	"base": {
+		"xript": "0.10",
+		"name": "host-time-host",
+		"limits": { "timeout_ms": 200 },
+		"bindings": {
+			"work": { "description": "Keeps the host busy.", "params": [{ "name": "ms", "type": "number" }] },
+			"call": { "description": "Calls the callback it is given.", "params": [{ "name": "fn", "type": "function" }] },
+			"wait": { "description": "Resolves after a delay.", "async": true, "params": [{ "name": "ms", "type": "number" }] },
+			"settle": { "description": "Calls the retained callback it is given and waits for it to settle.", "params": [{ "name": "fn", "type": "function", "retain": true }] }
+		}
+	},
+	"cases": [
+		{
+			"name": "host time inside a binding counts against the budget by default",
+			"countHostTime": true,
+			"sync": true,
+			"script": "work(300); for (var i = 0; i < 50000; i++) {} call(function () { return 1; })",
+			"expect": "limit"
+		},
+		{
+			"name": "with host time not counted, script after a long binding still runs",
+			"countHostTime": false,
+			"sync": true,
+			"script": "work(300); var n = 0; for (var i = 0; i < 50000; i++) n += i; call(function () { return n > 0 ? 'done' : 'no'; })",
+			"expect": { "value": "done" }
+		},
+		{
+			"name": "with host time not counted, a callback called after long host work still runs",
+			"countHostTime": false,
+			"sync": true,
+			"script": "call(function () { work(300); return call(function () { return 'inner'; }); })",
+			"expect": { "value": "inner" }
+		},
+		{
+			"name": "with host time not counted, a runaway script after a long binding is still stopped",
+			"countHostTime": false,
+			"sync": true,
+			"script": "work(300); while (true) {}",
+			"expect": "limit"
+		},
+		{
+			"name": "with host time not counted, a runaway callback inside a binding is still stopped",
+			"countHostTime": false,
+			"sync": true,
+			"script": "call(function () { while (true) {} })",
+			"expect": "limit"
+		},
+		{
+			"name": "with host time not counted, a runaway getter on a callback's return is still stopped",
+			"countHostTime": false,
+			"sync": true,
+			"script": "call(function () { return { get then() { while (true) {} } }; })",
+			"expect": "limit"
+		},
+		{
+			"name": "with host time not counted, a runaway retained callback a binding waits on is still stopped",
+			"countHostTime": false,
+			"sync": true,
+			"requires": "settle",
+			"script": "settle(function () { while (true) {} })",
+			"expect": "limit"
+		},
+		{
+			"name": "with host time not counted, a retained callback a binding waits on still settles",
+			"countHostTime": false,
+			"sync": true,
+			"requires": "settle",
+			"script": "work(300); settle(function () { return 'settled'; })",
+			"expect": { "value": "settled" }
+		},
+		{
+			"name": "time parked on an async binding counts against the budget by default",
+			"countHostTime": true,
+			"requires": "pending",
+			"source": "xript.exports.register('go', async function () { await wait(300); for (var i = 0; i < 50000; i++) {} return 'done'; });",
+			"expect": "limit"
+		},
+		{
+			"name": "with host time not counted, time parked on an async binding does not spend the budget",
+			"countHostTime": false,
+			"requires": "pending",
+			"source": "xript.exports.register('go', async function () { await wait(150); await wait(150); for (var i = 0; i < 50000; i++) {} return 'done'; });",
+			"expect": { "value": "done" }
+		},
+		{
+			"name": "with host time not counted, a module entry parked on an async binding does not spend the budget",
+			"countHostTime": false,
+			"requires": "pending",
+			"module": true,
+			"source": "await wait(150); await wait(150); for (var i = 0; i < 50000; i++) {} export function go() { return 'done'; }",
+			"expect": { "value": "done" }
+		},
+		{
+			"name": "with host time not counted, a runaway continuation after an async binding is still stopped",
+			"countHostTime": false,
+			"requires": "pending",
+			"continuation": true,
+			"source": "xript.exports.register('go', async function () { await wait(10); while (true) {} });",
+			"expect": "limit"
+		},
+		{
+			"name": "with host time not counted, a script spinning while its async binding is outstanding is still stopped",
+			"countHostTime": false,
+			"requires": "pending",
+			"source": "xript.exports.register('go', async function () { var pending = wait(1000); while (true) {} });",
+			"expect": "limit"
+		}
+	]
+}

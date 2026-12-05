@@ -64,6 +64,21 @@ public class FragmentVocabularyCorpusTests
                 ["attribute"] = a.Attribute,
             })]),
             $"{description}: strippedAttributes");
+
+        if (testCase["bindings"] is JsonObject bindingsNode)
+        {
+            var bindings = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var (key, value) in bindingsNode)
+                bindings[key] = value is null ? null : JsonSerializer.Deserialize<JsonElement>(value.ToJsonString());
+
+            var bound = FragmentBinder.Bind(result.Tree, bindings, profile!);
+            var expectedBound = expected["bound"]!.AsObject();
+            AssertJsonEqual(expectedBound["tree"]!, TreeToJson(bound.Tree), $"{description}: bound tree");
+            AssertJsonEqual(
+                expectedBound["diagnostics"]!,
+                DiagnosticsToJson(bound.Diagnostics),
+                $"{description}: bound diagnostics");
+        }
     }
 
     private static IReadOnlyDictionary<string, JsonElement>? ParseFormats(JsonNode? formats)

@@ -145,6 +145,7 @@ export {
 
 export {
 	sanitizeTree,
+	matchesJsonType,
 	type FragmentDiagnostic,
 	type DiagnosticCode,
 	type DiagnosticSeverity,

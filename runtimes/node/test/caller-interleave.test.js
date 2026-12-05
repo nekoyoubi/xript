@@ -77,11 +77,11 @@ describe("caller identity across interleaved async calls (node)", () => {
 		runtime.dispose();
 	});
 
-	it("leaves a continuation that outlives its call owned by no mod", async () => {
+	it("credits a continuation that outlives its call to the mod that called the binding", async () => {
 		const { runtime, seen } = setup();
 		assert.equal(await runtime.invokeModExportAsync("mod-a", "dangle", ["a", 10]), "mod-a");
 		await new Promise((resolve) => setTimeout(resolve, 40));
-		assert.deepEqual(seen, ["a:returned=mod-a", "a:late=null"]);
+		assert.deepEqual(seen, ["a:returned=mod-a", "a:late=mod-a"]);
 		runtime.dispose();
 	});
 });

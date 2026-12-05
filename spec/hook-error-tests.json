@@ -1,0 +1,364 @@
+{
+  "description": "Conformance corpus for the handler-failure sink (`onHookError` in the JavaScript runtimes, `on_hook_error` in Rust, `OnHookError` in C#) and for hook handlers that return a promise. Every runtime runs each case three times: with no sink, with a sink that records what it hears, and with a sink that throws on every call. A step's results must equal its `expect` in all three runs, so a sink never changes what a fire returns. Only the recording run compares `errors`. Results are compared after a JSON round trip, so `undefined` reads as `null`.",
+  "notes": [
+    "Each case builds a runtime from `manifest`, supplying the host binding `secret()` (it returns \"s3cret\") and granting no capabilities, so a call to `secret()` fails with a capability refusal. It runs `host` as host code through `execute` when the case has one, loads each entry of `mods` in order, then runs `steps` in order.",
+    "A mod is loaded from { xript: '0.10', name, version: '1.0.0', entry } with `source` as its entry script `main.js`. A mod with `exports` uses the entry { script: 'main.js', exports } where each named export is declared with its own name as its description; one without uses the entry 'main.js'. A mod's `fills`, when present, is its `fills` object.",
+    "Step kinds. `{ fire, phase?, data?, expect, errors }`: the runtime's synchronous hook fire (JavaScript `fireHook(fire, { phase, data })`, Rust `fire_hook(fire, &[data])` or `fire_hook_phase(fire, phase, data)`, C# `FireHook(fire, new FireHookOptions { Phase, Data })`); omit `data` to fire without one. `{ fireAsync, ... }`: the same through the asynchronous fire (`fireHookAsync`, `fire_hook_async` / `fire_hook_phase_async`, `FireHookAsync`). `{ emit, payload?, expect, errors }`: a host emit on the events bus. `{ emitAsync, ... }`: the same through the asynchronous emit (`emitAsync`, `emit_async`, `EmitAsync`). `{ fragment, lifecycle, errors }`: a fragment lifecycle fire with no bindings, whose handlers receive `undefined` as their bindings; its ops are not compared.",
+    "Each entry of `errors` is one call to the sink, in order. Only the fields an entry names are compared: `kind`, `id`, `phase`, `mod`, `name`, and `message` exactly, `messageContains` as a substring of `message`. Every reported error must also carry `stack`, a string or null; an entry that names `stack` compares it exactly.",
+    "A thrown value is read the same way everywhere: `name` is its `name` when that is a string, else \"Error\"; `message` is its `message` when that is a string, else \"\"; `stack` is its `stack` when that is a string, else null. A getter that throws while being read leaves that field at its default. A thrown non-object has name \"Error\", its text as `message`, and a null `stack`.",
+    "A hook fill's failure is reported with the hook as its `id` and the filling mod as its `mod`. A fill whose export throws, or whose promise rejects, is reported by that thrown or rejected value, read as every other handler's is.",
+    "`promise: true` marks a synchronous fire or emit that meets a handler, hook fill, or subscriber that returned a promise. What happens depends on whether the runtime's synchronous entry points settle a promise (see `spec/async-tests.json`, `executeResult`, and `spec/execution.md`). A runtime that cannot settle it (`@xriptjs/runtime`, `@xriptjs/runtime-node`) refuses it: the result reads as `undefined`, the sink hears an `AsyncHandlerError` naming the asynchronous fire, and the runtime compares `expect` and `errors`. A runtime that settles promise results (Rust, C#) settles this one too, and compares `settled` and `settledErrors` instead; a settled promise that rejected reads as `undefined` and is reported like a throw.",
+    "The asynchronous fire runs every handler exactly as the synchronous fire does, in registration order and all within the fire, and only then awaits each result that is a promise, so a handler that throws or a promise that rejects never delays the handlers after it. Results keep registration order whatever order the promises settle in."
+  ],
+  "manifest": {
+    "xript": "0.10",
+    "name": "hook-error-probe",
+    "bindings": {
+      "secret": { "description": "Returns a secret.", "capability": "vault.read" }
+    },
+    "capabilities": {
+      "vault.read": { "description": "Read the vault." }
+    },
+    "hooks": {
+      "tick": { "description": "An unphased tick." },
+      "save": { "description": "A phased save.", "phases": ["pre", "post"] }
+    },
+    "slots": [
+      { "id": "step", "accepts": ["application/x-xript-hook"], "description": "An event slot mods fill." }
+    ],
+    "events": [
+      { "id": "ping", "description": "A broadcast ping." }
+    ]
+  },
+  "cases": [
+    {
+      "name": "a throwing hook handler reads as undefined and is reported with its mod",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(function () { throw new TypeError('bad tick'); }); hooks.tick(function () { return 'ok'; });" }],
+      "steps": [
+        {
+          "fire": "tick",
+          "expect": [null, "ok"],
+          "errors": [{ "kind": "hook", "id": "tick", "phase": null, "mod": "alpha", "name": "TypeError", "message": "bad tick" }]
+        }
+      ]
+    },
+    {
+      "name": "a handler host code registered reports no mod",
+      "host": "hooks.tick(function () { throw new Error('host boom'); });",
+      "steps": [
+        {
+          "fire": "tick",
+          "expect": [null],
+          "errors": [{ "kind": "hook", "id": "tick", "phase": null, "mod": null, "name": "Error", "message": "host boom" }]
+        }
+      ]
+    },
+    {
+      "name": "a capability refusal inside a hook handler is reported",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(function () { return secret(); });" }],
+      "steps": [
+        {
+          "fire": "tick",
+          "expect": [null],
+          "errors": [{ "kind": "hook", "id": "tick", "mod": "alpha", "name": "CapabilityDeniedError", "messageContains": "vault.read" }]
+        }
+      ]
+    },
+    {
+      "name": "a phased fire reports the phase",
+      "mods": [{ "name": "beta", "source": "hooks.save.pre(function (a) { throw new RangeError('pre ' + a); }); hooks.save.post(function () { return 'post'; });" }],
+      "steps": [
+        {
+          "fire": "save",
+          "phase": "pre",
+          "data": { "a": 1 },
+          "expect": [null],
+          "errors": [{ "kind": "hook", "id": "save", "phase": "pre", "mod": "beta", "name": "RangeError", "message": "pre 1" }]
+        },
+        { "fire": "save", "phase": "post", "expect": ["post"], "errors": [] }
+      ]
+    },
+    {
+      "name": "one report per throwing handler, in the order they ran",
+      "mods": [
+        { "name": "alpha", "source": "hooks.tick(function () { throw new Error('first'); });" },
+        { "name": "beta", "source": "hooks.tick(function () { return 2; }); hooks.tick(function () { throw new Error('second'); });" }
+      ],
+      "steps": [
+        {
+          "fire": "tick",
+          "expect": [null, 2, null],
+          "errors": [
+            { "kind": "hook", "id": "tick", "mod": "alpha", "message": "first" },
+            { "kind": "hook", "id": "tick", "mod": "beta", "message": "second" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a thrown non-error is reported as text",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(function () { throw 'plain'; }); hooks.tick(function () { throw 42; });" }],
+      "steps": [
+        {
+          "fire": "tick",
+          "expect": [null, null],
+          "errors": [
+            { "kind": "hook", "mod": "alpha", "name": "Error", "message": "plain", "stack": null },
+            { "kind": "hook", "mod": "alpha", "name": "Error", "message": "42", "stack": null }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a thrown object without error fields reports the defaults",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(function () { throw { code: 7 }; });" }],
+      "steps": [
+        {
+          "fire": "tick",
+          "expect": [null],
+          "errors": [{ "kind": "hook", "mod": "alpha", "name": "Error", "message": "", "stack": null }]
+        }
+      ]
+    },
+    {
+      "name": "a getter that throws while the error is read leaves its field at the default",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(function () { var e = {}; Object.defineProperty(e, 'name', { value: 'Odd' }); Object.defineProperty(e, 'message', { get: function () { throw new Error('no'); } }); throw e; });" }],
+      "steps": [
+        {
+          "fire": "tick",
+          "expect": [null],
+          "errors": [{ "kind": "hook", "mod": "alpha", "name": "Odd", "message": "", "stack": null }]
+        }
+      ]
+    },
+    {
+      "name": "a hook fill export that throws is reported under its mod",
+      "mods": [
+        {
+          "name": "gamma",
+          "exports": ["onStep"],
+          "fills": { "step": [{ "handler": "onStep" }] },
+          "source": "xript.exports.register('onStep', function () { throw new TypeError('fill broke'); });"
+        }
+      ],
+      "steps": [
+        {
+          "fire": "step",
+          "expect": [null],
+          "errors": [{ "kind": "hook", "id": "step", "phase": null, "mod": "gamma", "name": "TypeError", "message": "fill broke" }]
+        }
+      ]
+    },
+    {
+      "name": "an events subscriber that throws is reported with the event it subscribed to",
+      "mods": [{ "name": "alpha", "source": "events.on('ping', function () { throw new Error('no pong'); }); events.on('ping', function () { return 'pong'; });" }],
+      "steps": [
+        {
+          "emit": "ping",
+          "expect": [null, "pong"],
+          "errors": [{ "kind": "event", "id": "ping", "phase": null, "mod": "alpha", "name": "Error", "message": "no pong" }]
+        }
+      ]
+    },
+    {
+      "name": "a fragment lifecycle handler that throws is reported with its fragment and lifecycle",
+      "mods": [{ "name": "alpha", "source": "hooks.fragment.mount('panel', function () { throw new Error('mount failed'); }); hooks.fragment.update('panel', function () { return 1; });" }],
+      "steps": [
+        {
+          "fragment": "panel",
+          "lifecycle": "mount",
+          "errors": [{ "kind": "fragment", "id": "panel", "phase": "mount", "mod": "alpha", "name": "Error", "message": "mount failed" }]
+        },
+        { "fragment": "panel", "lifecycle": "update", "errors": [] }
+      ]
+    },
+    {
+      "name": "a fire with no failures reports nothing",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(function () { return 'fine'; }); events.on('ping', function () { return 'pong'; });" }],
+      "steps": [
+        { "fire": "tick", "expect": ["fine"], "errors": [] },
+        { "fireAsync": "tick", "expect": ["fine"], "errors": [] },
+        { "emit": "ping", "expect": ["pong"], "errors": [] }
+      ]
+    },
+    {
+      "name": "a synchronous fire does not hand back a handler's promise",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(async function () { return 'later'; }); hooks.tick(function () { return 'now'; });" }],
+      "steps": [
+        {
+          "fire": "tick",
+          "promise": true,
+          "expect": [null, "now"],
+          "errors": [{ "kind": "hook", "id": "tick", "phase": null, "mod": "alpha", "name": "AsyncHandlerError", "messageContains": "promise" }],
+          "settled": ["later", "now"],
+          "settledErrors": []
+        }
+      ]
+    },
+    {
+      "name": "an asynchronous fire awaits each handler's promise",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(async function () { await null; return 'later'; }); hooks.tick(function () { return Promise.resolve('resolved'); }); hooks.tick(function () { return 'now'; });" }],
+      "steps": [
+        { "fireAsync": "tick", "expect": ["later", "resolved", "now"], "errors": [] }
+      ]
+    },
+    {
+      "name": "a handler promise that rejects reads as undefined and is reported",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(async function () { throw new Error('async boom'); }); hooks.tick(function () { return 'after'; });" }],
+      "steps": [
+        {
+          "fireAsync": "tick",
+          "expect": [null, "after"],
+          "errors": [{ "kind": "hook", "id": "tick", "phase": null, "mod": "alpha", "name": "Error", "message": "async boom" }]
+        },
+        {
+          "fire": "tick",
+          "promise": true,
+          "expect": [null, "after"],
+          "errors": [{ "kind": "hook", "id": "tick", "mod": "alpha", "name": "AsyncHandlerError" }],
+          "settled": [null, "after"],
+          "settledErrors": [{ "kind": "hook", "id": "tick", "mod": "alpha", "name": "Error", "message": "async boom" }]
+        }
+      ]
+    },
+    {
+      "name": "an asynchronous fire reports a synchronous throw as the synchronous fire does",
+      "mods": [{ "name": "alpha", "source": "hooks.tick(function () { throw new TypeError('sync in async'); }); hooks.tick(async function () { return 'ok'; });" }],
+      "steps": [
+        {
+          "fireAsync": "tick",
+          "expect": [null, "ok"],
+          "errors": [{ "kind": "hook", "id": "tick", "mod": "alpha", "name": "TypeError", "message": "sync in async" }]
+        }
+      ]
+    },
+    {
+      "name": "an asynchronous phased fire awaits that phase's handlers",
+      "mods": [{ "name": "beta", "source": "hooks.save.pre(async function (a) { return 'pre:' + a; }); hooks.save.post(async function () { return 'post'; });" }],
+      "steps": [
+        { "fireAsync": "save", "phase": "pre", "data": { "a": 2 }, "expect": ["pre:2"], "errors": [] }
+      ]
+    },
+    {
+      "name": "a hook fill's promise is awaited by the asynchronous fire",
+      "mods": [
+        {
+          "name": "gamma",
+          "exports": ["onStep"],
+          "fills": { "step": [{ "handler": "onStep" }] },
+          "source": "xript.exports.register('onStep', async function () { await null; return 'filled'; });"
+        }
+      ],
+      "steps": [
+        { "fireAsync": "step", "expect": ["filled"], "errors": [] },
+        {
+          "fire": "step",
+          "promise": true,
+          "expect": [null],
+          "errors": [{ "kind": "hook", "id": "step", "mod": "gamma", "name": "AsyncHandlerError" }],
+          "settled": ["filled"],
+          "settledErrors": []
+        }
+      ]
+    },
+    {
+      "name": "a hook fill's promise that rejects reads as undefined under the asynchronous fire and is reported",
+      "mods": [
+        {
+          "name": "gamma",
+          "exports": ["onStep"],
+          "fills": { "step": [{ "handler": "onStep" }] },
+          "source": "xript.exports.register('onStep', async function () { throw new RangeError('fill rejected'); });"
+        }
+      ],
+      "steps": [
+        {
+          "fireAsync": "step",
+          "expect": [null],
+          "errors": [{ "kind": "hook", "id": "step", "mod": "gamma", "name": "RangeError", "message": "fill rejected" }]
+        }
+      ]
+    },
+    {
+      "name": "a fragment lifecycle fired without bindings hands its handlers undefined",
+      "mods": [
+        {
+          "name": "alpha",
+          "source": "hooks.fragment.update('panel', function (bindings) { if (bindings !== undefined) throw new Error('bindings were ' + typeof bindings); });"
+        }
+      ],
+      "steps": [{ "fragment": "panel", "lifecycle": "update", "errors": [] }]
+    },
+    {
+      "name": "a synchronous emit does not hand back a subscriber's promise",
+      "mods": [
+        { "name": "alpha", "source": "events.on('ping', async function () { return 'later'; }); events.on('ping', function () { return 'now'; });" }
+      ],
+      "steps": [
+        {
+          "emit": "ping",
+          "promise": true,
+          "expect": [null, "now"],
+          "errors": [{ "kind": "event", "id": "ping", "phase": null, "mod": "alpha", "name": "AsyncHandlerError", "messageContains": "promise" }],
+          "settled": ["later", "now"],
+          "settledErrors": []
+        }
+      ]
+    },
+    {
+      "name": "an asynchronous emit awaits each subscriber's promise",
+      "mods": [
+        {
+          "name": "alpha",
+          "source": "events.on('ping', async function () { await null; return 'later'; }); events.on('ping', function () { return Promise.resolve('resolved'); }); events.on('ping', function () { return 'now'; });"
+        }
+      ],
+      "steps": [{ "emitAsync": "ping", "expect": ["later", "resolved", "now"], "errors": [] }]
+    },
+    {
+      "name": "a subscriber promise that rejects reads as undefined and is reported",
+      "mods": [
+        { "name": "alpha", "source": "events.on('ping', async function () { throw new Error('async boom'); }); events.on('ping', function () { return 'after'; });" }
+      ],
+      "steps": [
+        {
+          "emitAsync": "ping",
+          "expect": [null, "after"],
+          "errors": [{ "kind": "event", "id": "ping", "phase": null, "mod": "alpha", "name": "Error", "message": "async boom" }]
+        },
+        {
+          "emit": "ping",
+          "promise": true,
+          "expect": [null, "after"],
+          "errors": [{ "kind": "event", "id": "ping", "mod": "alpha", "name": "AsyncHandlerError" }],
+          "settled": [null, "after"],
+          "settledErrors": [{ "kind": "event", "id": "ping", "mod": "alpha", "name": "Error", "message": "async boom" }]
+        }
+      ]
+    },
+    {
+      "name": "a handler or subscriber promise that never settles reads as undefined and is reported",
+      "mods": [
+        {
+          "name": "alpha",
+          "source": "hooks.tick(function () { return new Promise(function () {}); }); hooks.tick(async function () { await new Promise(function () {}); return 'unreached'; }); hooks.tick(function () { return 'after'; }); events.on('ping', function () { return new Promise(function () {}); }); events.on('ping', function () { return 'pong'; });"
+        }
+      ],
+      "steps": [
+        {
+          "fireAsync": "tick",
+          "expect": [null, null, "after"],
+          "errors": [
+            { "kind": "hook", "id": "tick", "phase": null, "mod": "alpha", "name": "AsyncHandlerError", "messageContains": "promise" },
+            { "kind": "hook", "id": "tick", "phase": null, "mod": "alpha", "name": "AsyncHandlerError", "messageContains": "promise" }
+          ]
+        },
+        {
+          "emitAsync": "ping",
+          "expect": [null, "pong"],
+          "errors": [{ "kind": "event", "id": "ping", "phase": null, "mod": "alpha", "name": "AsyncHandlerError", "messageContains": "promise" }]
+        }
+      ]
+    }
+  ]
+}

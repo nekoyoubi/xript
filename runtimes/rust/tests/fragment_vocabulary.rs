@@ -5,8 +5,11 @@
 //! must produce the same tree, the same HTML projection, and the same
 //! diagnostics.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 
+use xript_runtime::fragment::process_tree;
 use xript_runtime::fragment::sanitize::sanitize_fragment;
 use xript_runtime::{
     resolve_format_profile, FragmentContentType, FragmentNode, VocabularyOptions,
@@ -24,6 +27,8 @@ struct Case {
     vocabularies: Option<serde_json::Value>,
     #[serde(default)]
     source: String,
+    #[serde(default)]
+    bindings: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     expected: Option<Expected>,
     #[serde(default, rename = "expectedError")]
@@ -46,6 +51,14 @@ struct Expected {
     diagnostics: serde_json::Value,
     stripped_elements: serde_json::Value,
     stripped_attributes: serde_json::Value,
+    #[serde(default)]
+    bound: Option<ExpectedBound>,
+}
+
+#[derive(Deserialize)]
+struct ExpectedBound {
+    tree: serde_json::Value,
+    diagnostics: serde_json::Value,
 }
 
 fn tree_to_json(tree: &[FragmentNode]) -> serde_json::Value {
@@ -204,6 +217,29 @@ fn matches_the_shared_vocabulary_corpus() {
                 expected.stripped_attributes.to_string(),
                 stripped_attributes.to_string(),
             );
+        }
+
+        if let Some(bindings) = &case.bindings {
+            let expected_bound = expected
+                .bound
+                .as_ref()
+                .unwrap_or_else(|| panic!("case '{}': bindings without 'expected.bound'", case.description));
+            let bindings: HashMap<String, serde_json::Value> =
+                bindings.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+            let bound = process_tree(&result.tree, &bindings, &profile);
+
+            let bound_tree = tree_to_json(&bound.tree);
+            if bound_tree != expected_bound.tree {
+                mismatch("bound tree", expected_bound.tree.to_string(), bound_tree.to_string());
+            }
+            let bound_diagnostics = diagnostics_to_json(&bound.diagnostics);
+            if bound_diagnostics != expected_bound.diagnostics {
+                mismatch(
+                    "bound diagnostics",
+                    expected_bound.diagnostics.to_string(),
+                    bound_diagnostics.to_string(),
+                );
+            }
         }
     }
 

@@ -10,7 +10,9 @@ import type { AsyncVariant } from "./quickjs-loader.js";
 import { AmbiguousExportError, BindingError, CapabilityDeniedError, CancellationError, InvokeError, ModEntryError, ImportDeniedError, ModuleUnsupportedError, LibraryUnavailableError, LibraryRegistrationError, HostEventsError } from "./errors.js";
 import { grantedSatisfies } from "./capabilities.js";
 import { findImportSpecifier, findImportSpecifiers, detectCommonJS } from "./module-support.js";
-import { marshalArgsToQuickJS, marshalToQuickJS, safeDispose } from "./marshal.js";
+import { marshalArgsToQuickJS, marshalToQuickJS, safeDispose, type LossRecorder } from "./marshal.js";
+import { crossingNotices, crossingSite, CrossingNotices, installCrossingNotices, reportInbound } from "./crossing-notices.js";
+import { readPrimitive, textOf, readThrown, unwrapCall } from "./crossing.js";
 import { containFault, containSurface, guardEngineCallback, guardHostCallbacks, GUARDED_JSON_SOURCE, isExhausted, SAFE_ASYNC_STACK_BYTES, stackLimitBytes } from "./stack-guard.js";
 import { CallbackScope, callbackSupportFor, configureCallbacks, functionParamChecks, functionParamViolation, readResult, releaseCallbackSupport, type CallbackSupport } from "./callbacks.js";
 import { CallerContext, type CallerLane } from "./caller-context.js";
@@ -23,7 +25,10 @@ import { createDebugController, type DebugController } from "./debug-session.js"
 import { instrumentSource } from "./debug-instrument.js";
 import type { NodeRef } from "./fragment.js";
 import { resolveCallerAware } from "./with-caller.js";
+import { HostClock, Park } from "./host-clock.js";
+import { afterSweep, outcomeOf, releasePromiseWatches, sweepPromises, watchPromise, type PromiseWatch } from "./promise-watch.js";
 import { installEventBus, type EmitResult, type EventBus } from "./event-bus.js";
+import { ASYNC_HANDLER_ERROR, asyncHandlerMessage, asyncSubscriberMessage, deliverHookError, DESCRIBE_FAILURE, newHookErrorReporter, pendingHandlerMessage, pendingSubscriberMessage, REPORT_KEY, type HookErrorListener, type UnhandledRejectionListener } from "./hook-errors.js";
 import {
 	DeprecationChannel,
 	SHADOWING_BUILTINS,
@@ -128,10 +133,31 @@ function refusePromiseResult(context: QuickJSContext | QuickJSAsyncContext, hand
 	);
 }
 
-/** Reads a result for the host and releases its handle, whether or not reading it threw. */
-function readAndRelease(context: QuickJSContext | QuickJSAsyncContext, handle: QuickJSHandle): unknown {
+/**
+ * Reads an `execute()` result under a budget of its own: reading runs the value's getters and
+ * `toJSON`, which must not outlast the limit any more than the script could.
+ */
+function readExecuteResult(
+	context: QuickJSContext | QuickJSAsyncContext,
+	pushInterruptFrame: (deadline: number, cancellation?: CancellationToken) => () => void,
+	handle: QuickJSHandle,
+	timeoutMs: number,
+	cancellation?: CancellationToken,
+): unknown {
+	const popInterrupt = pushInterruptFrame(Date.now() + timeoutMs, cancellation);
 	try {
-		return readResult(context, handle);
+		return readAndRelease(context, handle, crossingSite.execute());
+	} catch (error) {
+		throw interruptAsLimit(error, timeoutMs, cancellation);
+	} finally {
+		popInterrupt();
+	}
+}
+
+/** Reads a result for the host and releases its handle, whether or not reading it threw. */
+function readAndRelease(context: QuickJSContext | QuickJSAsyncContext, handle: QuickJSHandle, site?: string): unknown {
+	try {
+		return readResult(context, handle, true, site);
 	} finally {
 		if (handle.alive) handle.dispose();
 	}
@@ -330,6 +356,20 @@ export interface SandboxOptions {
 	budgetHandlers?: boolean;
 	/** Installs the manifest's top-level `events` binding as the `events` global, in place of the built-in bus. */
 	hostEvents?: boolean;
+	/** `false` stops charging host time (sync binding calls, parking on async bindings) to `timeout_ms`. */
+	countHostTime?: boolean;
+	/** Receives every hook, event, and fragment lifecycle handler failure the runtime swallows. */
+	onHookError?: HookErrorListener;
+	/** Accepted so the runtime can warn that this build never calls it. */
+	onUnhandledRejection?: UnhandledRejectionListener;
+}
+
+/** Stores the handler-failure reporter on the internals object, when the host listens for failures. */
+function installHookErrorReporter(context: QuickJSContext | QuickJSAsyncContext, listener: HookErrorListener | undefined): void {
+	if (!listener) return;
+	const reporter = newHookErrorReporter(context, listener);
+	defineValue(context, internalsOf(context), REPORT_KEY, reporter);
+	reporter.dispose();
 }
 
 export interface ExecutionResult {
@@ -403,6 +443,18 @@ const CONSOLE_METHOD_SEVERITY: Record<string, LogSeverity> = {
 	trace: "trace",
 };
 
+/**
+ * The QuickJS-WASM build exposes no promise rejection tracker, so this runtime cannot tell a
+ * handled rejection from an unhandled one. A host that set `onUnhandledRejection` hears that
+ * once, at creation, instead of waiting on a sink that is never called.
+ */
+function warnUntrackedRejections(handler: ConsoleHandler, options: SandboxOptions): void {
+	if (!options.onUnhandledRejection) return;
+	dispatchConsole(handler, "warn", "warn", [
+		"xript: onUnhandledRejection is set, but the QuickJS-WASM build behind @xriptjs/runtime cannot track unhandled promise rejections, so the sink will never be called. @xriptjs/runtime-node, xript-runtime, and Xript.Runtime support it.",
+	]);
+}
+
 function dispatchConsole(
 	handler: ConsoleHandler,
 	method: string,
@@ -465,7 +517,7 @@ const SEAL_FUNCTION_CONSTRUCTORS = `
 			Object.getPrototypeOf(async function* () {}),
 		];
 		for (var i = 0; i < prototypes.length; i++) {
-			Object.defineProperty(prototypes[i], "constructor", { value: refuse, writable: true, configurable: true });
+			Object.defineProperty(prototypes[i], "constructor", { __proto__: null, value: refuse, writable: true, configurable: true });
 		}
 	})();
 `;
@@ -484,6 +536,25 @@ function blockCodeGeneration(context: QuickJSContext | QuickJSAsyncContext): voi
 }
 
 /**
+ * `queueMicrotask` with the standard semantics, on the engine's own job queue: the callback runs
+ * as a promise reaction would, after the current synchronous code and in order with promise jobs.
+ * A callback that throws neither fails the code that queued it nor stops the microtasks after it.
+ */
+const QUEUE_MICROTASK_SOURCE = `
+	(function (resolved, then, apply, defineProperty, TypeErrorCtor) {
+		var queueMicrotask = function queueMicrotask(callback) {
+			if (typeof callback !== "function") throw new TypeErrorCtor("queueMicrotask() needs a function to call.");
+			apply(then, resolved, [function () { try { callback(); } catch (e) {} }]);
+		};
+		defineProperty(globalThis, "queueMicrotask", { __proto__: null, value: queueMicrotask, writable: true, enumerable: false, configurable: true });
+	})(Promise.resolve(), Promise.prototype.then, Reflect.apply, Object.defineProperty, TypeError);
+`;
+
+function installQueueMicrotask(context: QuickJSContext | QuickJSAsyncContext): void {
+	evalAndDispose(context, QUEUE_MICROTASK_SOURCE);
+}
+
+/**
  * The built-ins the runtime's own sandbox-side code calls, captured when that code is installed,
  * before any script runs, so a script that later replaces one changes nothing the runtime does.
  */
@@ -497,7 +568,7 @@ const CAPTURED_INTRINSICS = `
 	var ErrorCtor = Error;
 	var TypeErrorCtor = TypeError;
 	function put(target, key, value) {
-		defineProperty(target, key, { value: value, writable: true, enumerable: true, configurable: true });
+		defineProperty(target, key, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
 	}
 	function append(list, value) {
 		put(list, list.length, value);
@@ -517,7 +588,7 @@ function internalsOf(context: QuickJSContext | QuickJSAsyncContext): QuickJSHand
 	let held = internalsByContext.get(context);
 	if (!held) {
 		held = context.unwrapResult(context.evalCode(
-			`(function () {${CAPTURED_INTRINSICS} var internals = objectCreate(null); internals.put = put; internals.lock = function (target, key, value) { defineProperty(target, key, { value: value, writable: false, enumerable: false, configurable: false }); }; return internals; })()`,
+			`(function () {${CAPTURED_INTRINSICS} var internals = objectCreate(null); internals.put = put; internals.lock = function (target, key, value) { defineProperty(target, key, { __proto__: null, value: value, writable: false, enumerable: false, configurable: false }); }; return internals; })()`,
 			"xript-internals.js",
 		));
 		internalsByContext.set(context, held);
@@ -539,7 +610,7 @@ function defineValue(context: QuickJSContext | QuickJSAsyncContext, target: Quic
 	const result = context.callFunction(put, context.undefined, target, keyHandle, value);
 	keyHandle.dispose();
 	put.dispose();
-	context.unwrapResult(result).dispose();
+	unwrapCall(context, result).dispose();
 }
 
 function releaseInternals(context: QuickJSContext | QuickJSAsyncContext): void {
@@ -569,7 +640,7 @@ function injectErrorClasses(context: QuickJSContext | QuickJSAsyncContext): void
 	const factory = context.evalCode(`(function () {
 		var defineProperty = Object.defineProperty;
 		function own(target, key, value) {
-			defineProperty(target, key, { value: value, writable: true, enumerable: true, configurable: true });
+			defineProperty(target, key, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
 		}
 		class BindingError extends Error {
 			constructor(binding, message) {
@@ -638,7 +709,7 @@ const ASYNC_FROM_EXECUTE_MESSAGE =
  * `execute` calls running right now, during which an async binding refuses to start.
  */
 interface AsyncHost {
-	drain(lane: CallerLane): void;
+	drain(lane: CallerLane, owner?: string | null): void;
 	syncDepth: number;
 	/** Promises handed to scripts whose host work has not settled; disposing the runtime releases them. */
 	pending: Set<{ dispose(): void }>;
@@ -653,6 +724,12 @@ function createAsyncUnsupportedStub(
 	return context.newFunction(qualifiedName, () =>
 		createBindingError(context, qualifiedName, ASYNC_ON_SYNC_TIER_MESSAGE),
 	);
+}
+
+/** Reports what a binding's answer lost crossing into the sandbox, once per binding. */
+function answerLoss(context: QuickJSContext | QuickJSAsyncContext, qualifiedName: string): LossRecorder | undefined {
+	const notices = crossingNotices(context);
+	return notices ? (loss) => reportInbound(notices, loss, crossingSite.answer(qualifiedName)) : undefined;
 }
 
 function createHostFunctionWrapper(
@@ -686,10 +763,16 @@ function createHostFunctionWrapper(
 			const nativeArgs = handles.map((h, i) => scope.unmarshal(h, i));
 			const halted = scope.takeOutcome(undefined);
 			if (halted) return { error: halted };
-			const result = hostFn(...nativeArgs);
+			const stopHostClock = support.hostClock?.enter();
+			let result;
+			try {
+				result = hostFn(...nativeArgs);
+			} finally {
+				stopHostClock?.();
+			}
 			const stopped = scope.takeOutcome(undefined);
 			if (stopped) return { error: stopped };
-			return marshalToQuickJS(context, result, qualifiedName);
+			return marshalToQuickJS(context, result, qualifiedName, answerLoss(context, qualifiedName));
 		} catch (e) {
 			const original = scope.takeOutcome(e);
 			if (original) return { error: original };
@@ -736,7 +819,7 @@ function registerAsyncBinding(
 				if (!context.alive) return context.undefined;
 				const stopped = scope.takeOutcome(undefined);
 				if (stopped) return { error: stopped };
-				return marshalToQuickJS(context, result, qualifiedName);
+				return marshalToQuickJS(context, result, qualifiedName, answerLoss(context, qualifiedName));
 			} catch (e) {
 				if (!context.alive) return context.undefined;
 				const original = scope.takeOutcome(e);
@@ -773,6 +856,7 @@ function registerAsyncBinding(
 				return { error: halted };
 			}
 			const lane = callerContext.lane();
+			const owner = callerContext.current();
 			const deferred = context.newPromise();
 			const held = {
 				dispose(): void {
@@ -783,19 +867,23 @@ function registerAsyncBinding(
 			host.pending.add(held);
 			let pending: Promise<QuickJSHandle | { error: QuickJSHandle }>;
 			scope.enter();
+			const stopHostClock = support.hostClock?.enter();
 			try {
 				pending = settle(scope, nativeArgs);
 			} finally {
+				stopHostClock?.();
 				scope.leave();
 			}
+			lane.park?.start();
 			void pending.then((outcome) => {
 				const handle = "error" in outcome ? outcome.error : outcome;
 				host.pending.delete(held);
+				lane.park?.settle();
 				if (!context.alive) return;
 				if ("error" in outcome) deferred.reject(handle);
 				else deferred.resolve(handle);
 				safeDispose(context, handle);
-				host.drain(lane);
+				host.drain(lane, owner);
 			}, () => undefined);
 			return deferred.handle;
 		});
@@ -815,7 +903,8 @@ function registerAsyncBinding(
 const ASYNC_GATE_FACTORY_SOURCE = `(function (kind, name, capability, impl) {
 	if (kind === "denied") return function () { throw new CapabilityDeniedError(name, capability); };
 	if (kind === "missing") return function () { throw new BindingError(name, "not implemented by the app"); };
-	return function (...args) { return impl(...args); };
+	var apply = Reflect.apply;
+	return function () { return apply(impl, undefined, arguments); };
 })`;
 
 function registerBinding(
@@ -992,9 +1081,9 @@ function sealGlobals(context: QuickJSContext | QuickJSAsyncContext, manifest: Ma
 				if (!descriptor) continue;
 				if (descriptor.configurable) {
 					if ("value" in descriptor) {
-						Object.defineProperty(globalThis, names[i], { value: descriptor.value, writable: false, enumerable: descriptor.enumerable, configurable: false });
+						Object.defineProperty(globalThis, names[i], { __proto__: null, value: descriptor.value, writable: false, enumerable: descriptor.enumerable, configurable: false });
 					} else {
-						Object.defineProperty(globalThis, names[i], { get: descriptor.get, set: descriptor.set, enumerable: descriptor.enumerable, configurable: false });
+						Object.defineProperty(globalThis, names[i], { __proto__: null, get: descriptor.get, set: descriptor.set, enumerable: descriptor.enumerable, configurable: false });
 					}
 				}
 				if (frozenHolders[names[i]] === true && "value" in descriptor) {
@@ -1043,8 +1132,7 @@ function evalWithCallerContext(
 		"xript-dispatch.js",
 	));
 	const enter = context.newFunction("enterCaller", (owner: QuickJSHandle) => {
-		const modId = context.dump(owner);
-		callerContext.enter(typeof modId === "string" ? modId : null);
+		callerContext.enter(textOf(context, owner));
 		clock.start(callerContext.depth);
 	});
 	const leave = context.newFunction("leaveCaller", () => {
@@ -1060,19 +1148,59 @@ function evalWithCallerContext(
 
 function injectHookHelpers(context: QuickJSContext | QuickJSAsyncContext, callerContext: CallerContext, clock: HandlerClock): void {
 	evalWithCallerContext(context, callerContext, `(function (enterCaller, leaveCaller, internals) {
+		${DESCRIBE_FAILURE}
 		var handlersByKey = objectCreate(null);
 		var owners = objectCreate(null);
+		function pairOf(first, second) {
+			var pair = bareList();
+			pair[0] = first;
+			pair[1] = second;
+			return pair;
+		}
+		internals.__xript_report_failure = function(kind, id, phase, owner, e) {
+			var report = internals.${REPORT_KEY};
+			if (typeof report !== "function") return;
+			var described = describeFailure(e);
+			try {
+				report(kind, id, phase === undefined ? null : phase, typeof owner === "string" ? owner : null, described.name, described.message, described.stack);
+			} catch (ignored) {}
+		};
+		var marks = objectCreate(null);
+		var registrations = 0;
 		internals.__xript_register_handler = function(key, handler, owner) {
 			if (!handlersByKey[key]) {
 				handlersByKey[key] = [];
 				owners[key] = [];
+				marks[key] = [];
 			}
+			registrations += 1;
 			append(handlersByKey[key], handler);
 			append(owners[key], typeof owner === "string" ? owner : null);
+			append(marks[key], registrations);
 		};
-		internals.__xript_fire_handlers = function(key, data) {
+		internals.__xript_handler_mark = function() {
+			return registrations;
+		};
+		internals.__xript_drop_handlers_since = function(owner, mark) {
+			var keys = objectKeys(handlersByKey);
+			for (var k = 0; k < keys.length; k++) {
+				var key = keys[k];
+				var keptHandlers = [], keptOwners = [], keptMarks = [];
+				for (var i = 0; i < handlersByKey[key].length; i++) {
+					if (owners[key][i] === owner && marks[key][i] > mark) continue;
+					append(keptHandlers, handlersByKey[key][i]);
+					append(keptOwners, owners[key][i]);
+					append(keptMarks, marks[key][i]);
+				}
+				handlersByKey[key] = keptHandlers;
+				owners[key] = keptOwners;
+				marks[key] = keptMarks;
+			}
+		};
+		internals.__xript_fire_handlers = function(key, data, hook, phase) {
 			var handlers = handlersByKey[key];
-			if (!handlers || handlers.length === 0) return [];
+			if (!handlers || handlers.length === 0) return pairOf(bareList(), bareList());
+			var reportFailure = internals.__xript_report_failure;
 			var args;
 			if (typeof data === "object" && data !== null && !isArray(data)) {
 				var keys = objectKeys(data);
@@ -1082,17 +1210,21 @@ function injectHookHelpers(context: QuickJSContext | QuickJSAsyncContext, caller
 				args = data === undefined ? [] : [data];
 			}
 			var results = bareList();
+			var firedOwners = bareList();
 			for (var i = 0; i < handlers.length; i++) {
-				enterCaller(owners[key][i]);
+				var owner = owners[key][i];
+				firedOwners[i] = owner;
+				enterCaller(owner);
 				try {
 					results[i] = reflectApply(handlers[i], null, args);
 				} catch(e) {
 					results[i] = undefined;
+					reportFailure("hook", hook, phase, owner, e);
 				} finally {
 					leaveCaller();
 				}
 			}
-			return results;
+			return pairOf(results, firedOwners);
 		};
 	})`, clock);
 }
@@ -1188,33 +1320,72 @@ function freezeHooksAndFragments(
 	);
 }
 
-function injectFragmentAPI(context: QuickJSContext | QuickJSAsyncContext): void {
+/** A fragment id as its registry key spells it; an object a script passes reads as its tag. */
+function readFragmentId(context: QuickJSContext | QuickJSAsyncContext, handle: QuickJSHandle | undefined): string {
+	if (handle === undefined) return "undefined";
+	const kind = context.typeof(handle);
+	if (kind === "function") return "undefined";
+	if (kind === "object" && !context.sameValue(handle, context.null)) return "[object Object]";
+	return String(readPrimitive(context, handle));
+}
+
+function injectFragmentAPI(context: QuickJSContext | QuickJSAsyncContext, callerContext: CallerContext): void {
 	installInternals(context, `
 		var fragmentHandlers = objectCreate(null);
-		internals.__xript_register_fragment_handler = function(key, handler) {
+		var fragmentOwners = objectCreate(null);
+		var fragmentMarks = objectCreate(null);
+		var fragmentRegistrations = 0;
+		internals.__xript_register_fragment_handler = function(key, handler, owner) {
 			if (!fragmentHandlers[key]) {
 				fragmentHandlers[key] = [];
+				fragmentOwners[key] = [];
+				fragmentMarks[key] = [];
 			}
+			fragmentRegistrations += 1;
 			append(fragmentHandlers[key], handler);
+			append(fragmentOwners[key], typeof owner === "string" ? owner : null);
+			append(fragmentMarks[key], fragmentRegistrations);
 		};
-		internals.__xript_fire_fragment_handlers = function(key, bindings) {
+		internals.__xript_fragment_handler_mark = function() {
+			return fragmentRegistrations;
+		};
+		internals.__xript_drop_fragment_handlers_since = function(owner, mark) {
+			var keys = objectKeys(fragmentHandlers);
+			for (var k = 0; k < keys.length; k++) {
+				var key = keys[k];
+				var keptHandlers = [], keptOwners = [], keptMarks = [];
+				for (var i = 0; i < fragmentHandlers[key].length; i++) {
+					if (fragmentOwners[key][i] === owner && fragmentMarks[key][i] > mark) continue;
+					append(keptHandlers, fragmentHandlers[key][i]);
+					append(keptOwners, fragmentOwners[key][i]);
+					append(keptMarks, fragmentMarks[key][i]);
+				}
+				fragmentHandlers[key] = keptHandlers;
+				fragmentOwners[key] = keptOwners;
+				fragmentMarks[key] = keptMarks;
+			}
+		};
+		internals.__xript_fire_fragment_handlers = function(key, bindings, fragmentId, lifecycle) {
 			var handlers = fragmentHandlers[key];
 			if (!handlers || handlers.length === 0) return [];
+			var reportFailure = internals.__xript_report_failure;
 			var allOps = bareList();
 			for (var i = 0; i < handlers.length; i++) {
 				var fragmentProxy = {
-					toggle: function(target, condition) { allOps[allOps.length] = ({ op: "toggle", selector: target, value: !!condition }); },
-					addClass: function(target, className) { allOps[allOps.length] = ({ op: "addClass", selector: target, value: className }); },
-					removeClass: function(target, className) { allOps[allOps.length] = ({ op: "removeClass", selector: target, value: className }); },
-					setText: function(target, text) { allOps[allOps.length] = ({ op: "setText", selector: target, value: text }); },
-					setProp: function(target, prop, value) { allOps[allOps.length] = ({ op: "setProp", selector: target, prop: prop, value: value }); },
-					setAttr: function(target, attr, value) { allOps[allOps.length] = ({ op: "setAttr", selector: target, attr: attr, prop: attr, value: value }); },
-					removeAttr: function(target, attr) { allOps[allOps.length] = ({ op: "removeAttr", selector: target, attr: attr, prop: attr }); },
-					replaceChildren: function(target, content) { allOps[allOps.length] = ({ op: "replaceChildren", selector: target, value: content }); }
+					toggle: function(target, condition) { allOps[allOps.length] = ({ __proto__: null, op: "toggle", selector: target, value: !!condition }); },
+					addClass: function(target, className) { allOps[allOps.length] = ({ __proto__: null, op: "addClass", selector: target, value: className }); },
+					removeClass: function(target, className) { allOps[allOps.length] = ({ __proto__: null, op: "removeClass", selector: target, value: className }); },
+					setText: function(target, text) { allOps[allOps.length] = ({ __proto__: null, op: "setText", selector: target, value: text }); },
+					setProp: function(target, prop, value) { allOps[allOps.length] = ({ __proto__: null, op: "setProp", selector: target, prop: prop, value: value }); },
+					setAttr: function(target, attr, value) { allOps[allOps.length] = ({ __proto__: null, op: "setAttr", selector: target, attr: attr, prop: attr, value: value }); },
+					removeAttr: function(target, attr) { allOps[allOps.length] = ({ __proto__: null, op: "removeAttr", selector: target, attr: attr, prop: attr }); },
+					replaceChildren: function(target, content) { allOps[allOps.length] = ({ __proto__: null, op: "replaceChildren", selector: target, value: content }); }
 				};
 				try {
 					reflectApply(handlers[i], undefined, [bindings, fragmentProxy]);
-				} catch(e) {}
+				} catch(e) {
+					reportFailure("fragment", fragmentId, lifecycle, fragmentOwners[key][i], e);
+				}
 			}
 			return allOps;
 		};
@@ -1229,13 +1400,16 @@ function injectFragmentAPI(context: QuickJSContext | QuickJSAsyncContext): void 
 			if (handles.length < 2) {
 				return createBindingError(context, `hooks.fragment.${lifecycle}`, "expected (fragmentId, handler)");
 			}
-			const fragmentId = context.dump(handles[0]);
+			const fragmentId = readFragmentId(context, handles[0]);
 			const registryKey = `fragment:${lifecycle}:${fragmentId}`;
 
 			const registerFn = internal(context, "__xript_register_fragment_handler");
 			const keyStr = context.newString(registryKey);
-			const callResult = context.callFunction(registerFn, context.undefined, keyStr, handles[1]);
+			const owner = callerContext.current();
+			const ownerHandle = owner === null ? context.null : context.newString(owner);
+			const callResult = context.callFunction(registerFn, context.undefined, keyStr, handles[1], ownerHandle);
 			keyStr.dispose();
+			safeDispose(context, ownerHandle);
 			registerFn.dispose();
 			if (callResult.error) callResult.error.dispose();
 			else callResult.value.dispose();
@@ -1319,7 +1493,133 @@ function injectExportsAPI(context: QuickJSContext | QuickJSAsyncContext): void {
 			}
 			return harvested;
 		};
+		internals.__xript_snapshot_exports = function(owner) {
+			var copy = objectCreate(null);
+			var bucket = exportsByOwner[owner];
+			if (!bucket) return null;
+			var keys = objectKeys(bucket);
+			for (var i = 0; i < keys.length; i++) copy[keys[i]] = bucket[keys[i]];
+			return copy;
+		};
+		internals.__xript_restore_exports = function(owner, snapshot) {
+			if (snapshot === null) {
+				delete exportsByOwner[owner];
+				if (exportOwner === owner) exportsByOwner[owner] = objectCreate(null);
+				return;
+			}
+			exportsByOwner[owner] = snapshot;
+		};
+		internals.__xript_export_names = function(owner) {
+			var names = [];
+			var bucket = exportsByOwner[typeof owner === "string" ? owner : ""];
+			if (!bucket) return names;
+			var keys = objectKeys(bucket);
+			for (var i = 0; i < keys.length; i++) {
+				if (typeof bucket[keys[i]] === "function") append(names, keys[i]);
+			}
+			return names;
+		};
 	`);
+}
+
+/** Calls one of the runtime's internal functions with `args`; the caller owns the result handle. */
+function callInternal(context: QuickJSContext | QuickJSAsyncContext, name: string, ...args: QuickJSHandle[]): QuickJSHandle {
+	const fn = internal(context, name);
+	try {
+		return unwrapCall(context, context.callFunction(fn, context.undefined, ...args));
+	} finally {
+		fn.dispose();
+	}
+}
+
+function internalMark(context: QuickJSContext | QuickJSAsyncContext, name: string): number {
+	const handle = callInternal(context, name);
+	const mark = readPrimitive(context, handle);
+	handle.dispose();
+	return typeof mark === "number" ? mark : 0;
+}
+
+/**
+ * Notes what a mod load is about to add and returns its undo: the hook and fragment handlers and
+ * retained callbacks the mod's entry adds from here on, and the exports it registers, which go
+ * back to what the mod's namespace held before, and the event subscriptions, declarations and
+ * namespace claims it makes, through a bus checkpoint. A load the runtime refuses leaves nothing
+ * behind, and an earlier mod of the same name keeps what it had.
+ */
+function markModLoad(
+	context: QuickJSContext | QuickJSAsyncContext,
+	bus: EventBus,
+	retained: { mark(): number; releaseOwnerSince(owner: string, mark: number): number },
+	owner: string,
+): ModLoadMark {
+	const handlers = internalMark(context, "__xript_handler_mark");
+	const fragmentHandlers = internalMark(context, "__xript_fragment_handler_mark");
+	const callbacks = retained.mark();
+	const checkpoint = bus.checkpoint(owner);
+	const ownerHandle = context.newString(owner);
+	const exports = callInternal(context, "__xript_snapshot_exports", ownerHandle);
+	ownerHandle.dispose();
+	return {
+		keep() {
+			safeDispose(context, exports);
+			if (!isExhausted(context)) bus.release(checkpoint);
+		},
+		refuse() {
+			if (isExhausted(context)) return;
+			const name = context.newString(owner);
+			const marks = [context.newNumber(handlers), context.newNumber(fragmentHandlers)];
+			try {
+				callInternal(context, "__xript_drop_handlers_since", name, marks[0]).dispose();
+				callInternal(context, "__xript_drop_fragment_handlers_since", name, marks[1]).dispose();
+				callInternal(context, "__xript_restore_exports", name, exports).dispose();
+			} finally {
+				for (const handle of [name, ...marks, exports]) safeDispose(context, handle);
+			}
+			bus.rollback(checkpoint);
+			retained.releaseOwnerSince(owner, callbacks);
+		},
+	};
+}
+
+/** What {@link markModLoad} hands back: `refuse` undoes the load, `keep` lets it stand. */
+export interface ModLoadMark {
+	refuse(): void;
+	keep(): void;
+}
+
+function exportNamesInContext(context: QuickJSContext | QuickJSAsyncContext, owner: string): string[] {
+	const namesFn = internal(context, "__xript_export_names");
+	const ownerStr = context.newString(owner);
+	const result = context.callFunction(namesFn, context.undefined, ownerStr);
+	ownerStr.dispose();
+	namesFn.dispose();
+	if (result.error) {
+		result.error.dispose();
+		return [];
+	}
+	try {
+		return readNameList(context, result.value);
+	} finally {
+		result.value.dispose();
+	}
+}
+
+/**
+ * Reads the strings of an array the runtime's sandbox-side code built, element by element, so
+ * no index accessor a script defined on a prototype sees the read.
+ */
+function readNameList(context: QuickJSContext | QuickJSAsyncContext, list: QuickJSHandle): string[] {
+	const names: string[] = [];
+	const lengthHandle = context.getProp(list, "length");
+	const length = readPrimitive(context, lengthHandle);
+	lengthHandle.dispose();
+	for (let index = 0; index < (typeof length === "number" ? length : 0); index++) {
+		const nameHandle = context.getProp(list, index);
+		const name = textOf(context, nameHandle);
+		nameHandle.dispose();
+		if (name !== null) names.push(name);
+	}
+	return names;
 }
 
 type InvokeErrorDump = { name?: string; message?: string; export?: string; owners?: string[] } | undefined;
@@ -1329,7 +1629,13 @@ function throwInvokeFailure(errorObj: InvokeErrorDump, exportName: string): neve
 		throw new AmbiguousExportError(errorObj.export ?? exportName, errorObj.owners ?? []);
 	}
 	const message = errorObj?.message || String(errorObj);
-	throw new InvokeError(errorObj?.export ?? exportName, message);
+	const record = errorObj as { name?: unknown; message?: unknown; stack?: unknown } | undefined;
+	const isRecord = typeof record === "object" && record !== null;
+	throw new InvokeError(errorObj?.export ?? exportName, message, {
+		name: isRecord && typeof record.name === "string" ? record.name : "Error",
+		message: isRecord ? (typeof record.message === "string" ? record.message : "") : String(errorObj),
+		stack: isRecord && typeof record.stack === "string" ? record.stack : null,
+	});
 }
 
 function callInvokeExport(
@@ -1370,10 +1676,18 @@ function exportCaller(
 		result.error.dispose();
 		return null;
 	}
-	const owners = context.dump(result.value) as unknown;
-	result.value.dispose();
-	if (!Array.isArray(owners) || owners.length !== 1 || typeof owners[0] !== "string" || owners[0] === "") return null;
-	return owners[0];
+	try {
+		const lengthHandle = context.getProp(result.value, "length");
+		const length = readPrimitive(context, lengthHandle);
+		lengthHandle.dispose();
+		if (length !== 1) return null;
+		const ownerHandle = context.getProp(result.value, 0);
+		const sole = textOf(context, ownerHandle);
+		ownerHandle.dispose();
+		return sole === null || sole === "" ? null : sole;
+	} finally {
+		result.value.dispose();
+	}
 }
 
 function setExportOwnerInContext(
@@ -1389,23 +1703,36 @@ function setExportOwnerInContext(
 	else result.value.dispose();
 }
 
+/**
+ * What a synchronous export invocation does with a promise result: `true` refuses it, `"mark"`
+ * answers {@link PROMISE_RESULT} in its place, `false` reads it as it reads any object.
+ */
+export type PromiseResultPolicy = boolean | "mark";
+
+/** Stands in for an export's promise result under the `"mark"` policy. */
+export const PROMISE_RESULT: unique symbol = Symbol("xript.promiseResult");
+
 function invokeExportInContext(
 	context: QuickJSContext | QuickJSAsyncContext,
 	exportName: string,
 	args: unknown[],
 	owner?: string,
-	refusePromise = false,
+	refusePromise: PromiseResultPolicy = false,
 ): unknown {
 	const callResult = callInvokeExport(context, exportName, args, owner);
 
 	if (callResult.error) {
-		const errorObj = context.dump(callResult.error) as InvokeErrorDump;
+		const errorObj = readThrown(context, callResult.error) as InvokeErrorDump;
 		callResult.error.dispose();
 		throwInvokeFailure(errorObj, exportName);
 	}
 
-	if (refusePromise) refusePromiseResult(context, callResult.value, `the export "${exportName}"`, "its async invocation (invokeExportAsync(), invokeModExportAsync(), invokeCommandAsync())");
-	const value = readAndRelease(context, callResult.value);
+	if (refusePromise === "mark" && isPromiseHandle(context, callResult.value)) {
+		callResult.value.dispose();
+		return PROMISE_RESULT;
+	}
+	if (refusePromise === true) refusePromiseResult(context, callResult.value, `the export "${exportName}"`, "its async invocation (invokeExportAsync(), invokeModExportAsync(), invokeCommandAsync())");
+	const value = readAndRelease(context, callResult.value, crossingSite.export(exportName));
 	return value;
 }
 
@@ -1419,24 +1746,29 @@ async function invokeExportAsyncInContext(
 	const callResult = callInvokeExport(context, exportName, args, owner);
 
 	if (callResult.error) {
-		const errorObj = context.dump(callResult.error) as InvokeErrorDump;
+		const errorObj = readThrown(context, callResult.error) as InvokeErrorDump;
 		callResult.error.dispose();
 		throwInvokeFailure(errorObj, exportName);
 	}
 
 	const promiseHandle = callResult.value;
-	const resolved = context.resolvePromise(promiseHandle);
+	const resolved = outcomeOf(context, promiseHandle);
 	if (promiseHandle.alive) promiseHandle.dispose();
-	runtime.executePendingJobs();
+	const drained = runPendingJobs(context, runtime);
+	if (drained.error) {
+		const errorObj = readThrown(context, drained.error) as InvokeErrorDump;
+		if (drained.error.alive) drained.error.dispose();
+		throwInvokeFailure(errorObj, exportName);
+	}
 
 	const awaited = await resolved;
 	if (awaited.error) {
-		const errorObj = context.dump(awaited.error) as InvokeErrorDump;
+		const errorObj = readThrown(context, awaited.error) as InvokeErrorDump;
 		if (awaited.error.alive) awaited.error.dispose();
 		throwInvokeFailure(errorObj, exportName);
 	}
 
-	const value = readAndRelease(context, awaited.value);
+	const value = readAndRelease(context, awaited.value, crossingSite.export(exportName));
 	return value;
 }
 
@@ -1453,9 +1785,13 @@ function fireFragmentHookInContext(
 
 	const fireFn = internal(context, "__xript_fire_fragment_handlers");
 	const keyStr = context.newString(registryKey);
+	const idStr = context.newString(fragmentId);
+	const lifecycleStr = context.newString(lifecycle);
 
-	const callResult = context.callFunction(fireFn, context.undefined, keyStr, bindingsHandle);
+	const callResult = context.callFunction(fireFn, context.undefined, keyStr, bindingsHandle, idStr, lifecycleStr);
 	keyStr.dispose();
+	idStr.dispose();
+	lifecycleStr.dispose();
 	if (bindings !== undefined) safeDispose(context, bindingsHandle);
 	fireFn.dispose();
 
@@ -1464,27 +1800,57 @@ function fireFragmentHookInContext(
 		return [];
 	}
 
-	const result = readResult(context, callResult.value) as RawFragmentOp[];
-	callResult.value.dispose();
-	return Array.isArray(result) ? result : [];
+	try {
+		const result = readResult(context, callResult.value) as RawFragmentOp[];
+		return Array.isArray(result) ? result : [];
+	} finally {
+		callResult.value.dispose();
+	}
 }
 
-function fireHookInContext(
+/** The handlers one hook fire ran: each result's handle, with the mod that registered it. */
+interface FiredHandlers {
+	hook: string;
+	phase: string | null;
+	values: QuickJSHandle[];
+	owners: (string | null)[];
+}
+
+function isPromiseHandle(context: QuickJSContext | QuickJSAsyncContext, handle: QuickJSHandle): boolean {
+	if (context.typeof(handle) !== "object") return false;
+	const state = context.getPromiseState(handle);
+	if (state.type === "fulfilled" && state.notAPromise) return false;
+	if (state.type === "fulfilled" && state.value !== handle) state.value.dispose();
+	if (state.type === "rejected") state.error.dispose();
+	return true;
+}
+
+function releaseFired(fired: FiredHandlers): void {
+	for (const handle of fired.values) if (handle.alive) handle.dispose();
+}
+
+/**
+ * Runs every handler of one hook fire and hands back their result handles unread. The caller
+ * owns them and releases each, whether it reads it or awaits it.
+ */
+function runHookHandlers(
 	context: QuickJSContext | QuickJSAsyncContext,
 	manifest: Manifest,
 	hookName: string,
 	options?: FireHookOptions,
 	budgeted = false,
-): unknown[] {
+): FiredHandlers {
+	const phase = options?.phase ? options.phase : null;
+	const fired: FiredHandlers = { hook: hookName, phase, values: [], owners: [] };
 	const hookDef = effectiveHooks(manifest)[hookName];
-	if (!hookDef) return [];
+	if (!hookDef) return fired;
 
 	let registryKey: string;
-	if (options?.phase) {
-		if (!hookDef.phases || !hookDef.phases.includes(options.phase)) {
-			return [];
+	if (phase !== null) {
+		if (!hookDef.phases || !hookDef.phases.includes(phase)) {
+			return fired;
 		}
-		registryKey = `${hookName}:${options.phase}`;
+		registryKey = `${hookName}:${phase}`;
 	} else {
 		registryKey = hookName;
 	}
@@ -1496,38 +1862,208 @@ function fireHookInContext(
 
 	const fireFn = internal(context, "__xript_fire_handlers");
 	const keyStr = context.newString(registryKey);
+	const hookStr = context.newString(hookName);
+	const phaseHandle = phase === null ? context.null : context.newString(phase);
 
-	const callResult = context.callFunction(fireFn, context.undefined, keyStr, dataHandle);
+	const callResult = context.callFunction(fireFn, context.undefined, keyStr, dataHandle, hookStr, phaseHandle);
 	keyStr.dispose();
+	hookStr.dispose();
+	safeDispose(context, phaseHandle);
 	if (data !== undefined) safeDispose(context, dataHandle);
 	fireFn.dispose();
 
 	if (callResult.error) {
-		const dumped = budgeted ? (context.dump(callResult.error) as { message?: string } | undefined) : undefined;
+		const dumped = budgeted ? (readThrown(context, callResult.error) as { message?: string } | undefined) : undefined;
 		callResult.error.dispose();
 		if (budgeted) throw new Error(dumped?.message ?? String(dumped));
-		return [];
+		return fired;
 	}
 
-	const arrHandle = callResult.value;
+	const pair = callResult.value;
+	const arrHandle = context.getProp(pair, 0);
+	const ownersHandle = context.getProp(pair, 1);
+	pair.dispose();
 	try {
 		const lengthHandle = context.getProp(arrHandle, "length");
 		const length = context.getNumber(lengthHandle);
 		lengthHandle.dispose();
-
-		const results: unknown[] = [];
 		for (let i = 0; i < length; i++) {
-			const elemHandle = context.getProp(arrHandle, i);
-			try {
-				results.push(readResult(context, elemHandle));
-			} finally {
-				elemHandle.dispose();
-			}
+			fired.values.push(context.getProp(arrHandle, i));
+			const ownerHandle = context.getProp(ownersHandle, i);
+			fired.owners.push(context.typeof(ownerHandle) === "string" ? context.getString(ownerHandle) : null);
+			ownerHandle.dispose();
 		}
-		return results;
+		return fired;
+	} catch (error) {
+		releaseFired(fired);
+		throw error;
 	} finally {
 		arrHandle.dispose();
+		ownersHandle.dispose();
 	}
+}
+
+function fireHookInContext(
+	context: QuickJSContext | QuickJSAsyncContext,
+	manifest: Manifest,
+	hookName: string,
+	options?: FireHookOptions,
+	budgeted = false,
+	onHookError?: HookErrorListener,
+): unknown[] {
+	const fired = runHookHandlers(context, manifest, hookName, options, budgeted);
+	try {
+		return fired.values.map((handle, i) => {
+			if (isPromiseHandle(context, handle)) {
+				refuseAsyncHandler(onHookError, fired.hook, fired.phase, fired.owners[i]);
+				return undefined;
+			}
+			return readResult(context, handle, true, crossingSite.hook(hookName));
+		});
+	} finally {
+		releaseFired(fired);
+	}
+}
+
+function refuseAsyncHandler(onHookError: HookErrorListener | undefined, hook: string, phase: string | null, mod: string | null): void {
+	deliverHookError(onHookError, {
+		kind: "hook",
+		id: hook,
+		phase,
+		mod,
+		name: ASYNC_HANDLER_ERROR,
+		message: asyncHandlerMessage(hook, "fireHookAsync()"),
+		stack: null,
+	});
+}
+
+/**
+ * {@link fireHookInContext}, awaiting each handler's promise before reading it. Handlers run
+ * exactly as a synchronous fire runs them, in order and all within the fire; only the reading
+ * waits. A promise that rejects reads as `undefined` and its reason is reported as a handler
+ * failure. Each settled promise is read, and each rejection reported, under `read`, the same
+ * budget a synchronous fire reads its results under.
+ */
+function fireHookAsyncInContext(
+	context: QuickJSContext | QuickJSAsyncContext,
+	runtime: QuickJSRuntime | QuickJSAsyncRuntime,
+	callerContext: CallerContext,
+	manifest: Manifest,
+	hookName: string,
+	options?: FireHookOptions,
+	budgeted = false,
+	onHookError?: HookErrorListener,
+	drain: () => void = () => runPendingJobs(context, runtime),
+	read: ReadBudget = UNBUDGETED_READ,
+): Promise<unknown[]> {
+	const fired = runHookHandlers(context, manifest, hookName, options, budgeted);
+	const pending: Array<Promise<unknown>> = [];
+	const watches: PromiseWatch[] = [];
+	const site = crossingSite.hook(hookName);
+	try {
+		for (let i = 0; i < fired.values.length; i++) {
+			const handle = fired.values[i];
+			if (!isPromiseHandle(context, handle)) {
+				pending.push(Promise.resolve(readResult(context, handle, true, site)));
+				continue;
+			}
+			const owner = fired.owners[i];
+			const watch = watchPromise(context, handle);
+			watches.push(watch);
+			pending.push(watch.settled.then((settled) => {
+				if (settled.pending) {
+					deliverHookError(onHookError, { kind: "hook", id: fired.hook, phase: fired.phase, mod: owner, name: ASYNC_HANDLER_ERROR, message: pendingHandlerMessage(fired.hook), stack: null });
+					return undefined;
+				}
+				if (settled.error) {
+					const reason = settled.error;
+					try {
+						if (onHookError) read(() => callerContext.run(owner, () => reportRejectedHandler(context, reason, fired.hook, fired.phase, owner)));
+					} finally {
+						if (reason.alive) reason.dispose();
+					}
+					return undefined;
+				}
+				const value = settled.value;
+				return read(() => readAndRelease(context, value, site));
+			}));
+		}
+		drain();
+	} catch (error) {
+		abandon(pending, watches);
+		throw error;
+	} finally {
+		releaseFired(fired);
+	}
+	releaseWhenQuiet(context, watches);
+	return Promise.all(pending);
+}
+
+/** Keeps the results of a fire that failed part way from rejecting with no one listening, and stops waiting on them. */
+function abandon(results: Array<Promise<unknown>>, watches: PromiseWatch[] = []): void {
+	for (const result of results) result.catch(() => undefined);
+	for (const watch of watches) watch.release();
+}
+
+/**
+ * Settles a fire's watches whose promises are still pending once nothing is left that could
+ * settle them: the fire's job queue has run (a fire started inside a binding call waits for the
+ * drain of the call around it) and no async binding's host work is outstanding, so
+ * a fire never waits forever on a promise that can never settle. On the async sandbox a handler
+ * waiting on an async binding keeps the fire waiting until that binding settles and the drain it
+ * starts has run, and only a promise still pending after that is given up on.
+ */
+function releaseWhenQuiet(context: QuickJSContext | QuickJSAsyncContext, watches: PromiseWatch[]): void {
+	if (watches.length === 0) return;
+	const finish = (): boolean => {
+		if (callbackSupportFor(context).scopes.length > 0) return false;
+		if ((asyncHosts.get(context as QuickJSAsyncContext)?.pending.size ?? 0) > 0) return false;
+		for (const watch of watches) watch.release();
+		return true;
+	};
+	if (!finish()) afterSweep(context, finish);
+}
+
+/** Runs a read of script-owned values (getters, `toJSON`) under some budget, or none. */
+type ReadBudget = <T>(read: () => T) => T;
+
+const UNBUDGETED_READ: ReadBudget = (read) => read();
+
+/**
+ * Reads under the fire budget when the host turned handler budgets on: a fresh `limitMs` per
+ * read, and a read the budget stopped raises the execution-limit error a synchronous fire raises.
+ */
+function fireRead(budget: FireBudget | undefined, limitMs: number): ReadBudget {
+	if (!budget) return UNBUDGETED_READ;
+	return (read) => {
+		const disarm = budget.arm(limitMs);
+		try {
+			return read();
+		} catch (error) {
+			throw budget.stopped(error, limitMs);
+		} finally {
+			disarm();
+		}
+	};
+}
+
+function reportRejectedHandler(
+	context: QuickJSContext | QuickJSAsyncContext,
+	reason: QuickJSHandle,
+	hook: string,
+	phase: string | null,
+	owner: string | null,
+	failureKind: "hook" | "event" = "hook",
+): void {
+	const report = internal(context, "__xript_report_failure");
+	const kind = context.newString(failureKind);
+	const id = context.newString(hook);
+	const phaseHandle = phase === null ? context.null : context.newString(phase);
+	const ownerHandle = owner === null ? context.null : context.newString(owner);
+	const result = context.callFunction(report, context.undefined, kind, id, phaseHandle, ownerHandle, reason);
+	for (const handle of [report, kind, id, phaseHandle, ownerHandle]) safeDispose(context, handle);
+	if (result.error) result.error.dispose();
+	else result.value.dispose();
 }
 
 export type FragmentOpName =
@@ -1578,7 +2114,7 @@ function harvestModuleExports(
 	if (namespace.alive) namespace.dispose();
 
 	if (callResult.error) {
-		const errorObj = context.dump(callResult.error) as { message?: string } | undefined;
+		const errorObj = readThrown(context, callResult.error) as { message?: string } | undefined;
 		callResult.error.dispose();
 		throw new ModEntryError(
 			modName,
@@ -1586,9 +2122,11 @@ function harvestModuleExports(
 		);
 	}
 
-	const harvested = context.dump(callResult.value) as string[];
-	callResult.value.dispose();
-	return Array.isArray(harvested) ? harvested : [];
+	try {
+		return readNameList(context, callResult.value);
+	} finally {
+		callResult.value.dispose();
+	}
 }
 
 export interface SandboxResult {
@@ -1602,9 +2140,10 @@ export interface SandboxResult {
 	 * ceiling still clamps it, so a manifest cannot buy more than the host gave.
 	 * `refusePromise` is set by the host-facing synchronous invocations: an export that ends in a
 	 * promise is refused rather than handed over unsettled, and in the async sandbox an async
-	 * binding refuses to start during the call. A hook fill dispatch leaves it unset.
+	 * binding refuses to start during the call. A synchronous hook fill dispatch passes `"mark"`:
+	 * a promise result comes back as {@link PROMISE_RESULT} instead of being read.
 	 */
-	invokeExport: (name: string, args: unknown[], owner?: string, timeoutOverrideMs?: number, refusePromise?: boolean) => unknown;
+	invokeExport: (name: string, args: unknown[], owner?: string, timeoutOverrideMs?: number, refusePromise?: PromiseResultPolicy) => unknown;
 	invokeExportAsync: (
 		name: string,
 		args: unknown[],
@@ -1616,11 +2155,29 @@ export interface SandboxResult {
 	 * mod's own export namespace. Pass `null` to return to the host bucket.
 	 */
 	setExportOwner: (owner: string | null) => void;
+	/**
+	 * Runs the queued promise jobs now under a fresh budget, in the caller frame open now, so a
+	 * mod entry's continuations run as that mod before its load returns. Does nothing inside a
+	 * binding call.
+	 */
+	runJobs: () => void;
+	/** The names registered in one mod's export namespace, in registration order. */
+	exportNames: (owner: string) => string[];
+	/** Notes what a load of `owner` is about to add, so a refused load can be undone. */
+	markModLoad: (owner: string) => ModLoadMark;
+	/** The runtime's deprecation channel. */
+	deprecations: DeprecationChannel;
 	fireHook: (hookName: string, options?: FireHookOptions) => unknown[];
+	/** {@link fireHook}, awaiting each handler's promise before reading it. */
+	fireHookAsync: (hookName: string, options?: FireHookOptions) => Promise<unknown[]>;
 	fireFragmentHook: (fragmentId: string, lifecycle: string, bindings?: Record<string, unknown>) => RawFragmentOp[];
 	emit: (eventId: string, payload?: unknown) => unknown[];
 	/** {@link emit} with each result tagged by the mod that subscribed the handler. */
 	emitTagged: (eventId: string, payload?: unknown) => EmitResult[];
+	/** {@link emit}, awaiting each subscriber's promise before reading it. */
+	emitAsync: (eventId: string, payload?: unknown) => Promise<unknown[]>;
+	/** {@link emitTagged}, awaiting each subscriber's promise before reading it. */
+	emitTaggedAsync: (eventId: string, payload?: unknown) => Promise<EmitResult[]>;
 	/** Cancels every subscription `owner` holds and returns how many there were. */
 	cancelOwned: (owner: string | null) => number;
 	/** Adds an event to the catalogue at runtime; returns the entry as stored. */
@@ -1658,28 +2215,286 @@ function fireBudget(
 }
 
 /**
+ * Runs one hook fire's handlers, under the fire budget when the host turned budgets on, and
+ * restores the caller stack on the way out. A fire its budget stopped answers `stoppedValue`.
+ */
+function runHookFire<T>(
+	callerContext: CallerContext,
+	budget: FireBudget | undefined,
+	limitMs: () => number,
+	run: (budgeted: boolean) => T,
+	stoppedValue: () => T,
+): T {
+	const depth = callerContext.depth;
+	if (!budget) {
+		try {
+			return run(false);
+		} finally {
+			callerContext.unwindTo(depth);
+		}
+	}
+	const limit = limitMs();
+	const disarm = budget.arm(limit);
+	try {
+		return run(true);
+	} catch (error) {
+		const stopped = budget.stopped(error, limit);
+		if (stopped !== error) throw stopped;
+		return stoppedValue();
+	} finally {
+		disarm();
+		callerContext.unwindTo(depth);
+	}
+}
+
+/**
  * The host side of the bus. An emit restores the caller stack on the way out: a handler stopped
  * by its deadline never runs the kernel's per-handler pop.
  */
-function busSurface(bus: EventBus, callerContext: CallerContext, budget?: FireBudget, limitMs = DEFAULT_TIMEOUT_MS) {
-	const emitTagged = (eventId: string, payload?: unknown): EmitResult[] => {
+function busSurface(
+	context: QuickJSContext | QuickJSAsyncContext,
+	runtime: QuickJSRuntime | QuickJSAsyncRuntime,
+	bus: EventBus,
+	callerContext: CallerContext,
+	onHookError?: HookErrorListener,
+	budget?: FireBudget,
+	limitMs = DEFAULT_TIMEOUT_MS,
+	fires?: HostFires,
+) {
+	function fire<T>(eventId: string, run: () => T): T {
 		const depth = callerContext.depth;
 		const disarm = budget?.arm(limitMs);
 		try {
-			return bus.emit(eventId, busArgs(payload));
+			return fires ? fires.run(eventSubject(eventId), run) : run();
 		} catch (error) {
 			throw budget ? budget.stopped(error, limitMs) : error;
 		} finally {
 			disarm?.();
 			callerContext.unwindTo(depth);
 		}
+	}
+	const emitTagged = (eventId: string, payload?: unknown): EmitResult[] =>
+		fire(eventId, () =>
+			bus.emit(eventId, busArgs(payload), (owner) =>
+				deliverHookError(onHookError, {
+					kind: "event",
+					id: eventId,
+					phase: null,
+					mod: owner,
+					name: ASYNC_HANDLER_ERROR,
+					message: asyncSubscriberMessage(eventId, "emitAsync()"),
+					stack: null,
+				}),
+			),
+		);
+	/**
+	 * {@link emitTagged}, awaiting each subscriber's promise before reading it. The subscribers all
+	 * run within the emit, as a synchronous emit runs them; only the reading waits. A promise that
+	 * rejects reads as `undefined` and its reason is reported as a handler failure. Every result is
+	 * read under the fire budget, a plain one within the emit and a settled one in a fresh budget
+	 * of its own.
+	 */
+	const read = fireRead(budget, limitMs);
+	const emitTaggedAsync = (eventId: string, payload?: unknown): Promise<EmitResult[]> => {
+		const site = crossingSite.event(eventId);
+		const results: Array<Promise<EmitResult>> = [];
+		const watches: PromiseWatch[] = [];
+		try {
+			fire(eventId, () => {
+				const handles = bus.emitHandles(eventId, busArgs(payload));
+				try {
+					for (const { owner, value } of handles) {
+						if (context.typeof(value) === "function") {
+							results.push(Promise.resolve({ owner, value: undefined }));
+						} else if (!isPromiseHandle(context, value)) {
+							results.push(Promise.resolve({ owner, value: readResult(context, value, true, site) }));
+						} else {
+							const watch = watchPromise(context, value);
+							watches.push(watch);
+							results.push(watch.settled.then((settled) => {
+								if (settled.pending) {
+									deliverHookError(onHookError, { kind: "event", id: eventId, phase: null, mod: owner, name: ASYNC_HANDLER_ERROR, message: pendingSubscriberMessage(eventId), stack: null });
+									return { owner, value: undefined };
+								}
+								if (settled.error) {
+									const reason = settled.error;
+									try {
+										if (onHookError) read(() => callerContext.run(owner, () => reportRejectedHandler(context, reason, eventId, null, owner, "event")));
+									} finally {
+										if (reason.alive) reason.dispose();
+									}
+									return { owner, value: undefined };
+								}
+								const settledValue = settled.value;
+								return { owner, value: read(() => readAndRelease(context, settledValue, site)) };
+							}));
+						}
+					}
+				} finally {
+					for (const handle of handles) if (handle.value.alive) handle.value.dispose();
+				}
+			});
+			if (fires) fires.drain(eventSubject(eventId));
+			else runPendingJobs(context, runtime);
+		} catch (error) {
+			abandon(results, watches);
+			return Promise.reject(error);
+		}
+		releaseWhenQuiet(context, watches);
+		return Promise.all(results);
 	};
 	return {
 		emit: (eventId: string, payload?: unknown) => emitTagged(eventId, payload).map((result) => result.value),
 		emitTagged,
+		emitAsync: async (eventId: string, payload?: unknown) => (await emitTaggedAsync(eventId, payload)).map((result) => result.value),
+		emitTaggedAsync,
 		cancelOwned: (owner: string | null) => bus.cancelOwned(owner),
 		declareEvent: (entry: unknown) => bus.declare(entry),
 		callerContext,
+	};
+}
+
+/**
+ * The fires the host starts itself, outside any binding call. Leaving a handler of one runs the
+ * jobs that handler queued while its frame is still open, before the next handler starts, the
+ * way a browser runs a microtask checkpoint after each listener of a native event, so each
+ * handler's continuations are credited to its own mod. A fire started from script (a mod's
+ * emit, or a host fire from inside a binding) cannot run jobs mid-script; its handlers' jobs run
+ * when the call that started it runs them, credited to that call's mod.
+ */
+interface HostFires {
+	run<T>(subject: FireSubject, fire: () => T): T;
+	/** Whether a handler entered at `depth` belongs to a host-started fire, whose jobs run as it is left. */
+	drainsAt(depth: number): boolean;
+	settle(depth: number): void;
+	/**
+	 * Runs the queued jobs an asynchronous fire awaits, under the same budget a handler's jobs run
+	 * under. A job its budget stopped is reported to the handler-failure sink against `subject`,
+	 * or the fire running now.
+	 */
+	drain(subject?: FireSubject): void;
+}
+
+/** The hook or event a host fire is for, which a stopped handler continuation is reported against. */
+interface FireSubject {
+	kind: "hook" | "event";
+	id: string;
+	phase: string | null;
+}
+
+function eventSubject(id: string): FireSubject {
+	return { kind: "event", id, phase: null };
+}
+
+function hookSubject(id: string, options?: FireHookOptions): FireSubject {
+	return { kind: "hook", id, phase: options?.phase ? options.phase : null };
+}
+
+function hostFireJobs(
+	context: QuickJSContext | QuickJSAsyncContext,
+	runtime: QuickJSRuntime | QuickJSAsyncRuntime,
+	callerContext: CallerContext,
+	pushInterruptFrame: (deadline: number, cancellation?: CancellationToken) => () => boolean,
+	timeoutMs: number,
+	cancellation?: CancellationToken,
+	onHookError?: HookErrorListener,
+): HostFires {
+	let base: number | null = null;
+	let current: FireSubject | null = null;
+	return {
+		run(subject, fire) {
+			const previous = base;
+			const previousSubject = current;
+			base = callbackSupportFor(context).scopes.length === 0 ? callerContext.depth : null;
+			current = subject;
+			try {
+				return fire();
+			} finally {
+				base = previous;
+				current = previousSubject;
+			}
+		},
+		drainsAt(depth) {
+			return base !== null && depth === base + 1;
+		},
+		settle(depth) {
+			if (!this.drainsAt(depth)) return;
+			this.drain();
+		},
+		drain(subject) {
+			const popInterrupt = pushInterruptFrame(Date.now() + timeoutMs, cancellation);
+			let stopped;
+			let interrupted = false;
+			try {
+				stopped = runQueuedJobs(context, runtime);
+			} finally {
+				interrupted = popInterrupt();
+			}
+			const reportedAgainst = subject ?? current;
+			if ((!stopped && !interrupted) || !reportedAgainst) return;
+			interrupted ||= typeof stopped?.message === "string" && stopped.message.includes("interrupted");
+			const failure: { name?: unknown; message?: unknown } = !interrupted && stopped ? stopped : cancellation?.cancelled ? new CancellationError() : executionLimitError(timeoutMs);
+			deliverHookError(onHookError, {
+				...reportedAgainst,
+				mod: callerContext.current(),
+				name: typeof failure.name === "string" ? failure.name : "Error",
+				message: typeof failure.message === "string" ? failure.message : "",
+				stack: null,
+			});
+		},
+	};
+}
+
+/**
+ * Queues the attribution marker: a job that, when the drain reaches it, opens a no-mod frame for
+ * every job behind it. It is queued on a promise the runtime made before any script ran, whose
+ * own `constructor` is pinned, so no `then`, `constructor`, or species a script planted is ever
+ * looked up and a script cannot keep the marker from being queued.
+ */
+const ATTRIBUTION_MARKER_SOURCE = `(function (marker) {
+	var settled = Promise.resolve();
+	Object.defineProperty(settled, "constructor", { __proto__: null, value: undefined, writable: false, enumerable: false, configurable: false });
+	var then = Promise.prototype.then;
+	var apply = Reflect.apply;
+	return function () { apply(then, settled, [marker]); };
+})`;
+
+/** Installs the attribution marker for `context` and returns the function that queues it. */
+function installAttributionMarker(context: QuickJSContext | QuickJSAsyncContext, callerContext: CallerContext): () => void {
+	const factory = context.unwrapResult(context.evalCode(ATTRIBUTION_MARKER_SOURCE, "xript-marker.js"));
+	const marker = context.newFunction("attributionMarker", () => {
+		callerContext.enter(null);
+	});
+	const queue = context.unwrapResult(context.callFunction(factory, context.undefined, marker));
+	factory.dispose();
+	marker.dispose();
+	defineValue(context, internalsOf(context), "__xript_queue_marker", queue);
+	queue.dispose();
+	return () => {
+		const queueMarker = internal(context, "__xript_queue_marker");
+		const result = context.callFunction(queueMarker, context.undefined);
+		queueMarker.dispose();
+		if (result.error) result.error.dispose();
+		else result.value.dispose();
+	};
+}
+
+/**
+ * `clock`, also running a host-started fire's handler jobs as each handler is left. Before a
+ * handler of another mod runs in any other fire (one a mod started, or a host fire from inside a
+ * binding call), the attribution marker is queued: the jobs the starting call queued ahead of it
+ * keep that call's mod, and the handler's continuations, behind it, run as no mod.
+ */
+function drainingHandlers(clock: HandlerClock, fires: HostFires, callerContext: CallerContext, queueMarker: () => void): HandlerClock {
+	return {
+		start: (depth) => {
+			if (!fires.drainsAt(depth) && callerContext.ownerAt(depth - 2) !== callerContext.current()) queueMarker();
+			clock.start(depth);
+		},
+		stop: (depth) => {
+			clock.stop(depth);
+			fires.settle(depth);
+		},
 	};
 }
 
@@ -1708,6 +2523,8 @@ function refusedBusSurface(callerContext: CallerContext): ReturnType<typeof busS
 	return {
 		emit: refuse("emit"),
 		emitTagged: refuse("emit"),
+		emitAsync: (() => Promise.reject(new HostEventsError(hostEventsRefusal("emitAsync")))) as (eventId: string, payload?: unknown) => Promise<unknown[]>,
+		emitTaggedAsync: (() => Promise.reject(new HostEventsError(hostEventsRefusal("emitAsync")))) as (eventId: string, payload?: unknown) => Promise<EmitResult[]>,
 		cancelOwned: refuse("cancelOwned"),
 		declareEvent: refuse("declareEvent"),
 		callerContext,
@@ -1756,6 +2573,11 @@ function clampLimit(requested: number | undefined, hard: number | undefined): nu
 interface InterruptFrame {
 	deadline: number;
 	cancellation?: CancellationToken;
+	/** The host clock's reading when the frame was pushed. */
+	hostMark: number;
+	park?: Park;
+	/** Set once the engine is interrupted while this frame is the innermost. */
+	interrupted?: boolean;
 }
 
 /**
@@ -1766,34 +2588,53 @@ interface InterruptFrame {
  * clear disarm the outer one for the rest of its execution; a frame stack
  * cannot, because the handler stays installed until the stack empties and the
  * tightest live deadline always governs.
+ *
+ * With a `hostClock` (`countHostTime: false`), each frame's deadline moves back by the host time
+ * that accrued while it was live, and by the time its call spent parked on async bindings
+ * (`park`), so only the script's own running time spends the budget. Pushing a frame from
+ * inside a binding call pauses that call's host time until the frame is popped.
  */
-function createInterruptStack(runtime: QuickJSRuntime | QuickJSAsyncRuntime, callerContext: CallerContext) {
+function createInterruptStack(runtime: QuickJSRuntime | QuickJSAsyncRuntime, callerContext: CallerContext, hostClock: HostClock | null = null) {
 	const frames: InterruptFrame[] = [];
 
-	function due(): boolean {
+	function expired(): boolean {
+		const now = Date.now();
+		const hostTotal = hostClock ? hostClock.total(now) : 0;
 		for (const frame of frames) {
 			if (frame.cancellation?.cancelled) return true;
-			if (Date.now() >= frame.deadline) return true;
+			const credit = hostClock ? hostTotal - frame.hostMark + (frame.park?.total(now) ?? 0) : 0;
+			if (now >= frame.deadline + credit) return true;
 		}
 		return false;
 	}
 
+	function due(): boolean {
+		if (!expired()) return false;
+		const innermost = frames[frames.length - 1];
+		if (innermost) innermost.interrupted = true;
+		return true;
+	}
+
 	const handler = guardEngineCallback(runtime, due, true);
 
-	return function pushInterruptFrame(deadline: number, cancellation?: CancellationToken): () => void {
-		const frame: InterruptFrame = { deadline, cancellation };
+	/** Pushes a frame and returns its pop, which answers whether the engine was interrupted while the frame was innermost. */
+	return function pushInterruptFrame(deadline: number, cancellation?: CancellationToken, park?: Park): () => boolean {
+		const resumeHostClock = hostClock?.suspend();
+		const frame: InterruptFrame = { deadline, cancellation, hostMark: hostClock ? hostClock.total() : 0, park };
 		frames.push(frame);
 		if (frames.length === 1) runtime.setInterruptHandler(handler);
 		const callerDepth = callerContext.depth;
 
 		let popped = false;
 		return () => {
-			if (popped) return;
+			if (popped) return frame.interrupted === true;
 			popped = true;
+			resumeHostClock?.();
 			callerContext.unwindTo(callerDepth);
 			const index = frames.lastIndexOf(frame);
 			if (index !== -1) frames.splice(index, 1);
 			if (frames.length === 0) runtime.removeInterruptHandler();
+			return frame.interrupted === true;
 		};
 	};
 }
@@ -1824,11 +2665,58 @@ function interruptAsLimit(error: unknown, timeoutMs: number, cancellation?: Canc
 	return executionLimitError(timeoutMs);
 }
 
+const callerContexts = new WeakMap<QuickJSContext | QuickJSAsyncContext, CallerContext>();
+
+/**
+ * Runs the queued promise jobs, then settles every promise watch those jobs settled. Every drain
+ * goes through here, which is how the host hears a sandbox promise settle without a script's
+ * `then` ever running. An attribution marker the drain ran left a no-mod frame open for the jobs
+ * behind it; the drain closes it again on the way out.
+ */
+function runPendingJobs(context: QuickJSContext | QuickJSAsyncContext, runtime: QuickJSRuntime | QuickJSAsyncRuntime) {
+	const callerContext = callerContexts.get(context);
+	const depth = callerContext?.depth ?? 0;
+	let drained;
+	try {
+		drained = runtime.executePendingJobs();
+	} finally {
+		callerContext?.unwindTo(depth);
+	}
+	sweepPromises(context);
+	return drained;
+}
+
+/**
+ * Runs every queued promise job now, inside whatever caller frame is open, so the continuations
+ * a call queued are credited to the mod whose frame queued them rather than to whichever call
+ * next drains the queue; the jobs behind an attribution marker run as no mod. A call made from
+ * inside a binding call leaves the queue alone, since running jobs there would run them in the
+ * middle of the script that called the binding.
+ * Returns what stopped a job (an interrupt), dumped, or `null`.
+ */
+function runQueuedJobs(
+	context: QuickJSContext | QuickJSAsyncContext,
+	runtime: QuickJSRuntime | QuickJSAsyncRuntime,
+): { message?: string; name?: string } | null {
+	if (isExhausted(context) || callbackSupportFor(context).scopes.length > 0) return null;
+	let drained;
+	try {
+		drained = runPendingJobs(context, runtime);
+	} catch (error) {
+		throw containFault(context, error);
+	}
+	if (!drained.error) return null;
+	const failure = readThrown(context, drained.error) as { message?: string; name?: string } | null;
+	if (drained.error.alive) drained.error.dispose();
+	return failure ?? { message: "a queued job failed" };
+}
+
 function throwFromError(
-	errorObj: { message?: string; name?: string } | null | undefined,
+	thrown: unknown,
 	timeoutMs: number,
 	cancellation?: CancellationToken,
 ): never {
+	const errorObj = thrown as { message?: string; name?: string } | null | undefined;
 	const interrupted =
 		errorObj && typeof errorObj === "object" && typeof errorObj.message === "string" && errorObj.message.includes("interrupted");
 
@@ -1860,15 +2748,15 @@ function injectDebugProbe(context: QuickJSAsyncContext, controller: DebugControl
 	const pause = controller.makePause();
 
 	const shouldFn = context.newFunction(controller.probeNames.shouldStop, (lineHandle: QuickJSHandle) => {
-		const line = context.dump(lineHandle) as number;
+		const line = readPrimitive(context, lineHandle) as number;
 		return shouldStop(line) ? context.true : context.false;
 	});
 	lockGlobal(context, controller.probeNames.shouldStop, shouldFn);
 	shouldFn.dispose();
 
 	const pauseFn = context.newAsyncifiedFunction(controller.probeNames.pause, async (...handles: QuickJSHandle[]) => {
-		const line = context.dump(handles[0]) as number;
-		const column = context.dump(handles[1]) as number;
+		const line = readPrimitive(context, handles[0]) as number;
+		const column = readPrimitive(context, handles[1]) as number;
 		const locals = handles.length > 2 ? (readResult(context, handles[2], false) as Record<string, unknown>) : {};
 		await pause(line, column, locals);
 		return context.undefined;
@@ -1907,7 +2795,8 @@ export function createSandboxSync(
 	const auditEmit = makeAuditEmitter(options.audit);
 
 	const runtime = quickjs.newRuntime();
-	const pushInterruptFrame = createInterruptStack(runtime, callerContext);
+	const hostClock = options.countHostTime === false ? new HostClock() : null;
+	const pushInterruptFrame = createInterruptStack(runtime, callerContext, hostClock);
 
 	if (memoryMb) {
 		runtime.setMemoryLimit(memoryMb * 1024 * 1024);
@@ -1916,15 +2805,19 @@ export function createSandboxSync(
 
 	const context = runtime.newContext();
 	guardHostCallbacks(context);
+	callerContexts.set(context, callerContext);
 	const retained = configureCallbacks(context, manifest.types, {
 		callerContext,
 		limit: limits.max_retained_callbacks ?? DEFAULT_MAX_RETAINED_CALLBACKS,
 		timeoutMs,
 		pushInterruptFrame,
+		runJobs: () => runQueuedJobs(context, runtime),
 		cancellation,
 	}).retained!;
+	callbackSupportFor(context).hostClock = hostClock;
 
 	const sandboxConsole = options.console ?? {};
+	warnUntrackedRejections(sandboxConsole, options);
 
 	const asyncBindingNames = collectAsyncBindingNames(manifest.bindings);
 	if (asyncBindingNames.length > 0) {
@@ -1933,17 +2826,22 @@ export function createSandboxSync(
 		]);
 	}
 
+	installCrossingNotices(context, new CrossingNotices((message) => dispatchConsole(sandboxConsole, "warn", "warn", [message])));
 	injectConsole(context, sandboxConsole);
 	blockCodeGeneration(context);
+	installQueueMicrotask(context);
+	const queueMarker = installAttributionMarker(context, callerContext);
 	injectErrorClasses(context);
 	injectBindings(context, manifest, hostBindings, grantedCapabilities, null, auditEmit);
 	const shadowable = captureShadowable(context, manifest.bindings);
 	const deprecations = new DeprecationChannel(options.onDeprecation);
 	const handlerBudget = options.budgetHandlers ? fireBudget(pushInterruptFrame, cancellation) : undefined;
-	const clock: HandlerClock = handlerBudget ? UNTIMED : unbudgetedHandlerClock(timeoutMs, deprecations);
+	const hostFires = hostFireJobs(context, runtime, callerContext, pushInterruptFrame, timeoutMs, cancellation, options.onHookError);
+	const clock: HandlerClock = drainingHandlers(handlerBudget ? UNTIMED : unbudgetedHandlerClock(timeoutMs, deprecations), hostFires, callerContext, queueMarker);
 	injectHooks(context, manifest, grantedCapabilities, callerContext, clock);
-	const bus = installEventBus(context, manifest.events, grantedCapabilities, callerContext, clock, !options.hostEvents);
-	injectFragmentAPI(context);
+	installHookErrorReporter(context, options.onHookError);
+	const bus = installEventBus(context, manifest.events, grantedCapabilities, callerContext, clock, !options.hostEvents, options.onHookError);
+	injectFragmentAPI(context, callerContext);
 	injectExportsAPI(context);
 	freezeHooksAndFragments(context, manifest);
 	reportShadowedBindings(deprecations, replacedBindings(context, shadowable));
@@ -1962,13 +2860,13 @@ export function createSandboxSync(
 		const duration_ms = performance.now() - start;
 
 		if (result.error) {
-			const errorObj = context.dump(result.error);
+			const errorObj = readThrown(context, result.error);
 			result.error.dispose();
 			throwFromError(errorObj, timeoutMs, cancellation);
 		}
 
 		refusePromiseResult(context, result.value);
-		const value = readAndRelease(context, result.value);
+		const value = readExecuteResult(context, pushInterruptFrame, result.value, timeoutMs, cancellation);
 		return { value, duration_ms };
 	}
 
@@ -1985,37 +2883,53 @@ export function createSandboxSync(
 		}
 
 		if (result.error) {
-			const errorObj = context.dump(result.error);
+			const errorObj = readThrown(context, result.error);
 			if (result.error.alive) result.error.dispose();
 			throwFromError(errorObj, timeoutMs, cancellation);
 		}
 
 		const promiseHandle = result.value;
-		const resolved = context.resolvePromise(promiseHandle);
+		const resolved = outcomeOf(context, promiseHandle);
 		if (promiseHandle.alive) promiseHandle.dispose();
-		runtime.executePendingJobs();
+		const popJobs = pushInterruptFrame(Date.now() + timeoutMs, cancellation);
+		let drained;
+		try {
+			drained = runPendingJobs(context, runtime);
+		} catch (error) {
+			throw containFault(context, error);
+		} finally {
+			popJobs();
+		}
+		if (drained.error) {
+			const stopped = readThrown(context, drained.error);
+			if (drained.error.alive) drained.error.dispose();
+			throwFromError(stopped, timeoutMs, cancellation);
+		}
 
 		const awaited = await resolved;
 		const duration_ms = performance.now() - start;
 
 		if (awaited.error) {
-			const errorObj = context.dump(awaited.error);
+			const errorObj = readThrown(context, awaited.error);
 			if (awaited.error.alive) awaited.error.dispose();
 			throwFromError(errorObj, timeoutMs, cancellation);
 		}
 
-		const value = readAndRelease(context, awaited.value);
+		const value = readExecuteResult(context, pushInterruptFrame, awaited.value, timeoutMs, cancellation);
 		return { value, duration_ms };
 	}
 
-	function invokeExport(name: string, args: unknown[], owner?: string, timeoutOverrideMs?: number, refusePromise = false): unknown {
+	function invokeExport(name: string, args: unknown[], owner?: string, timeoutOverrideMs?: number, refusePromise: PromiseResultPolicy = false): unknown {
 		if (cancellation?.cancelled) throw new CancellationError();
 		const budgetMs = callTimeoutMs(timeoutOverrideMs);
 		const popInterrupt = pushInterruptFrame(Date.now() + budgetMs, cancellation);
 		try {
-			return callerContext.run(exportCaller(context, name, owner), () =>
-				invokeExportInContext(context, name, args, owner, refusePromise),
-			);
+			return callerContext.run(exportCaller(context, name, owner), () => {
+				const value = invokeExportInContext(context, name, args, owner, refusePromise);
+				const stopped = runQueuedJobs(context, runtime);
+				if (stopped) throwFromError(stopped, budgetMs, cancellation);
+				return value;
+			});
 		} catch (error) {
 			throw interruptAsLimit(error, budgetMs, cancellation);
 		} finally {
@@ -2043,31 +2957,42 @@ export function createSandboxSync(
 		}
 	}
 
+	/** Runs the queued promise jobs under a fresh budget, in the caller frame open now. */
+	function runJobs(): void {
+		const popInterrupt = pushInterruptFrame(Date.now() + timeoutMs, cancellation);
+		let stopped;
+		try {
+			stopped = runQueuedJobs(context, runtime);
+		} finally {
+			popInterrupt();
+		}
+		if (stopped) throwFromError(stopped, timeoutMs, cancellation);
+	}
+
 	function setExportOwner(owner: string | null): void {
 		setExportOwnerInContext(context, owner);
 	}
 
+	const hookLimitMs = (hookName: string) => () => callTimeoutMs(effectiveHooks(manifest)[hookName]?.limits?.timeout_ms);
+
 	function fireHook(hookName: string, opts?: FireHookOptions): unknown[] {
-		const depth = callerContext.depth;
-		if (!handlerBudget) {
-			try {
-				return fireHookInContext(context, manifest, hookName, opts);
-			} finally {
-				callerContext.unwindTo(depth);
-			}
-		}
-		const limitMs = callTimeoutMs(effectiveHooks(manifest)[hookName]?.limits?.timeout_ms);
-		const disarm = handlerBudget.arm(limitMs);
-		try {
-			return fireHookInContext(context, manifest, hookName, opts, true);
-		} catch (error) {
-			const stopped = handlerBudget.stopped(error, limitMs);
-			if (stopped !== error) throw stopped;
-			return [];
-		} finally {
-			disarm();
-			callerContext.unwindTo(depth);
-		}
+		return runHookFire(
+			callerContext,
+			handlerBudget,
+			hookLimitMs(hookName),
+			(budgeted) => hostFires.run(hookSubject(hookName, opts), () => fireHookInContext(context, manifest, hookName, opts, budgeted, options.onHookError)),
+			() => [],
+		);
+	}
+
+	function fireHookAsync(hookName: string, opts?: FireHookOptions): Promise<unknown[]> {
+		return runHookFire(
+			callerContext,
+			handlerBudget,
+			hookLimitMs(hookName),
+			(budgeted) => hostFires.run(hookSubject(hookName, opts), () => fireHookAsyncInContext(context, runtime, callerContext, manifest, hookName, opts, budgeted, options.onHookError, () => hostFires.drain(), fireRead(handlerBudget, hookLimitMs(hookName)()))),
+			() => Promise.resolve([]),
+		);
 	}
 
 	function fireFragmentHook(fragmentId: string, lifecycle: string, bindings?: Record<string, unknown>): RawFragmentOp[] {
@@ -2098,11 +3023,12 @@ export function createSandboxSync(
 		releaseConsoleSupport(context);
 		releaseCallbackSupport(context);
 		releaseInternals(context);
+		releasePromiseWatches(context);
 		context.dispose();
 		runtime.dispose();
 	}
 
-	return containSurface(context, { execute, executeAsync, debugExecute, evaluateModule, invokeExport, invokeExportAsync, setExportOwner, fireHook, fireFragmentHook, ...(options.hostEvents ? refusedBusSurface(callerContext) : busSurface(bus, callerContext, handlerBudget, callTimeoutMs())), debugSession, releaseRetained, dispose });
+	return containSurface(context, { execute, executeAsync, debugExecute, evaluateModule, invokeExport, invokeExportAsync, setExportOwner, runJobs, exportNames: (owner: string) => exportNamesInContext(context, owner), markModLoad: (owner: string) => markModLoad(context, bus, retained, owner), deprecations, fireHook, fireHookAsync, fireFragmentHook, ...(options.hostEvents ? refusedBusSurface(callerContext) : busSurface(context, runtime, bus, callerContext, options.onHookError, handlerBudget, callTimeoutMs(), hostFires)), debugSession, releaseRetained, dispose });
 }
 
 export async function createSandboxAsync(
@@ -2132,15 +3058,19 @@ export async function createSandboxAsync(
 
 	const context = await newAsyncContext(variant);
 	guardHostCallbacks(context);
+	callerContexts.set(context, callerContext);
 	const runtime = context.runtime;
-	const pushInterruptFrame = createInterruptStack(runtime, callerContext);
+	const hostClock = options.countHostTime === false ? new HostClock() : null;
+	const pushInterruptFrame = createInterruptStack(runtime, callerContext, hostClock);
 	const retained = configureCallbacks(context, manifest.types, {
 		callerContext,
 		limit: limits.max_retained_callbacks ?? DEFAULT_MAX_RETAINED_CALLBACKS,
 		timeoutMs,
 		pushInterruptFrame,
+		runJobs: () => runQueuedJobs(context, runtime),
 		cancellation,
 	}).retained!;
+	callbackSupportFor(context).hostClock = hostClock;
 
 	validateLibraryRegistration(manifest, options.libraries);
 	const resolveLibrary = makeLibraryResolver(manifest, options.libraries, grantedCapabilities);
@@ -2159,20 +3089,26 @@ export async function createSandboxAsync(
 	runtime.setMaxStackSize(stackLimitBytes(maxStackDepth, SAFE_ASYNC_STACK_BYTES));
 
 	const sandboxConsole = options.console ?? {};
+	warnUntrackedRejections(sandboxConsole, options);
 
 	const debugController = options.debug ? createDebugController(options.debug, "instrumented") : null;
 
+	installCrossingNotices(context, new CrossingNotices((message) => dispatchConsole(sandboxConsole, "warn", "warn", [message])));
 	injectConsole(context, sandboxConsole);
 	blockCodeGeneration(context);
+	installQueueMicrotask(context);
+	const queueMarker = installAttributionMarker(context, callerContext);
 	injectErrorClasses(context);
 	injectBindings(context, manifest, hostBindings, grantedCapabilities, callerContext, auditEmit);
 	const shadowable = captureShadowable(context, manifest.bindings);
 	const deprecations = new DeprecationChannel(options.onDeprecation);
 	const handlerBudget = options.budgetHandlers ? fireBudget(pushInterruptFrame, cancellation) : undefined;
-	const clock: HandlerClock = handlerBudget ? UNTIMED : unbudgetedHandlerClock(timeoutMs, deprecations);
+	const hostFires = hostFireJobs(context, runtime, callerContext, pushInterruptFrame, timeoutMs, cancellation, options.onHookError);
+	const clock: HandlerClock = drainingHandlers(handlerBudget ? UNTIMED : unbudgetedHandlerClock(timeoutMs, deprecations), hostFires, callerContext, queueMarker);
 	injectHooks(context, manifest, grantedCapabilities, callerContext, clock);
-	const bus = installEventBus(context, manifest.events, grantedCapabilities, callerContext, clock, !options.hostEvents);
-	injectFragmentAPI(context);
+	installHookErrorReporter(context, options.onHookError);
+	const bus = installEventBus(context, manifest.events, grantedCapabilities, callerContext, clock, !options.hostEvents, options.onHookError);
+	injectFragmentAPI(context, callerContext);
 	injectExportsAPI(context);
 	freezeHooksAndFragments(context, manifest);
 	reportShadowedBindings(deprecations, replacedBindings(context, shadowable));
@@ -2190,15 +3126,20 @@ export async function createSandboxAsync(
 	/**
 	 * Drains the job queue in `lane` under a fresh budget: the continuations it runs belong to
 	 * the call that queued them, so they are credited to that call's mod rather than to whichever
-	 * call drains them. A continuation stopped by its budget can never settle the call it belongs
-	 * to, so every call still waiting is failed with the stop instead of waiting forever.
+	 * call drains them. `owner`, when given, is the mod that called the async binding whose
+	 * settling queued them; its frame is opened for the drain, so a continuation that outlives
+	 * its call is still credited to that mod. A continuation stopped by its budget can never
+	 * settle the call it belongs to, so every call still waiting is failed with the stop instead
+	 * of waiting forever.
 	 */
-	function drainWithin(lane: CallerLane): void {
+	function drainWithin(lane: CallerLane, owner?: string | null): void {
 		if (isExhausted(context)) return;
 		const popInterrupt = pushInterruptFrame(Date.now() + timeoutMs, cancellation);
 		let drained;
 		try {
-			drained = callerContext.within(lane, () => runtime.executePendingJobs());
+			drained = callerContext.within(lane, () =>
+				owner === undefined ? runPendingJobs(context, runtime) : callerContext.run(owner, () => runPendingJobs(context, runtime)),
+			);
 		} catch (error) {
 			const failure = containFault(context, error);
 			for (const stall of [...stalls]) stall(failure);
@@ -2207,7 +3148,7 @@ export async function createSandboxAsync(
 			popInterrupt();
 		}
 		if (drained.error) {
-			const failure = context.dump(drained.error);
+			const failure = readThrown(context, drained.error);
 			if (drained.error.alive) drained.error.dispose();
 			for (const stall of [...stalls]) stall(failure);
 		}
@@ -2232,11 +3173,11 @@ export async function createSandboxAsync(
 		const lane = callerContext.lane();
 		const result = callInvokeExport(context, name, args, owner);
 		if (result.error) {
-			const errorObj = context.dump(result.error) as InvokeErrorDump;
+			const errorObj = readThrown(context, result.error) as InvokeErrorDump;
 			if (result.error.alive) result.error.dispose();
 			throwInvokeFailure(errorObj, name);
 		}
-		const resolved = context.resolvePromise(result.value);
+		const resolved = outcomeOf(context, result.value);
 		if (result.value.alive) result.value.dispose();
 		drainWithin(lane);
 		let awaited;
@@ -2247,11 +3188,11 @@ export async function createSandboxAsync(
 			throwInvokeFailure(failure as InvokeErrorDump, name);
 		}
 		if (awaited.error) {
-			const errorObj = context.dump(awaited.error) as InvokeErrorDump;
+			const errorObj = readThrown(context, awaited.error) as InvokeErrorDump;
 			if (awaited.error.alive) awaited.error.dispose();
 			throwInvokeFailure(errorObj, name);
 		}
-		const value = readAndRelease(context, awaited.value);
+		const value = readAndRelease(context, awaited.value, crossingSite.export(name));
 		return value;
 	}
 
@@ -2270,13 +3211,13 @@ export async function createSandboxAsync(
 		const duration_ms = performance.now() - start;
 
 		if (result.error) {
-			const errorObj = context.dump(result.error);
+			const errorObj = readThrown(context, result.error);
 			result.error.dispose();
 			throwFromError(errorObj, timeoutMs, cancellation);
 		}
 
 		refusePromiseResult(context, result.value);
-		const value = readAndRelease(context, result.value);
+		const value = readExecuteResult(context, pushInterruptFrame, result.value, timeoutMs, cancellation);
 		return { value, duration_ms };
 	}
 
@@ -2293,13 +3234,13 @@ export async function createSandboxAsync(
 		const result = await context.evalCodeAsync(wrappedCode, "xript-script.js");
 
 		if (result.error) {
-			const errorObj = context.dump(result.error);
+			const errorObj = readThrown(context, result.error);
 			if (result.error.alive) result.error.dispose();
 			throwFromError(errorObj, timeoutMs, cancellation);
 		}
 
 		const promiseHandle = result.value;
-		const resolved = context.resolvePromise(promiseHandle);
+		const resolved = outcomeOf(context, promiseHandle);
 		if (promiseHandle.alive) promiseHandle.dispose();
 		drainWithin(lane);
 
@@ -2307,7 +3248,7 @@ export async function createSandboxAsync(
 		const duration_ms = performance.now() - start;
 
 		if (awaited.error) {
-			const errorObj = context.dump(awaited.error);
+			const errorObj = readThrown(context, awaited.error);
 			if (awaited.error.alive) awaited.error.dispose();
 			throwFromError(errorObj, timeoutMs, cancellation);
 		}
@@ -2329,27 +3270,31 @@ export async function createSandboxAsync(
 			resolveLibrary(specifier);
 		}
 
-		const popInterrupt = pushInterruptFrame(Date.now() + timeoutMs, cancellation);
-		const lane = callerContext.lane();
-		let namespace: QuickJSHandle;
-		try {
+		const park = hostClock ? new Park() : undefined;
+		const popInterrupt = pushInterruptFrame(Date.now() + timeoutMs, cancellation, park);
+		const evaluate = async (): Promise<QuickJSHandle> => {
+			const lane = callerContext.lane();
 			const result = await context.evalCodeAsync(code, `xript-mod-${modName}.js`, { type: "module" });
 			if (result.error) {
-				const errorObj = context.dump(result.error) as { message?: string } | undefined;
+				const errorObj = readThrown(context, result.error) as { message?: string } | undefined;
 				if (result.error.alive) result.error.dispose();
 				throw new ModEntryError(modName, errorObj?.message || String(errorObj));
 			}
 
-			const resolved = context.resolvePromise(result.value);
+			const resolved = outcomeOf(context, result.value);
 			if (result.value.alive) result.value.dispose();
 			drainWithin(lane);
 			const awaited = await resolved;
 			if (awaited.error) {
-				const errorObj = context.dump(awaited.error) as { message?: string } | undefined;
+				const errorObj = readThrown(context, awaited.error) as { message?: string } | undefined;
 				if (awaited.error.alive) awaited.error.dispose();
 				throw new ModEntryError(modName, errorObj?.message || String(errorObj));
 			}
-			namespace = awaited.value;
+			return awaited.value;
+		};
+		let namespace: QuickJSHandle;
+		try {
+			namespace = park ? await callerContext.runAsync(callerContext.current(), evaluate, park) : await evaluate();
 		} finally {
 			popInterrupt();
 		}
@@ -2371,13 +3316,13 @@ export async function createSandboxAsync(
 		}
 
 		if (result.error) {
-			const errorObj = context.dump(result.error);
+			const errorObj = readThrown(context, result.error);
 			if (result.error.alive) result.error.dispose();
 			throwFromError(errorObj, timeoutMs, cancellation);
 		}
 
 		const promiseHandle = result.value;
-		const resolved = context.resolvePromise(promiseHandle);
+		const resolved = outcomeOf(context, promiseHandle);
 		if (promiseHandle.alive) promiseHandle.dispose();
 		drainWithin(lane);
 
@@ -2391,28 +3336,31 @@ export async function createSandboxAsync(
 		const duration_ms = performance.now() - start;
 
 		if (awaited.error) {
-			const errorObj = context.dump(awaited.error);
+			const errorObj = readThrown(context, awaited.error);
 			if (awaited.error.alive) awaited.error.dispose();
 			throwFromError(errorObj, timeoutMs, cancellation);
 		}
 
-		const value = readAndRelease(context, awaited.value);
+		const value = readExecuteResult(context, pushInterruptFrame, awaited.value, timeoutMs, cancellation);
 		return { value, duration_ms };
 	}
 
-	function invokeExport(name: string, args: unknown[], owner?: string, timeoutOverrideMs?: number, refusePromise = false): unknown {
+	function invokeExport(name: string, args: unknown[], owner?: string, timeoutOverrideMs?: number, refusePromise: PromiseResultPolicy = false): unknown {
 		if (cancellation?.cancelled) throw new CancellationError();
 		const budgetMs = callTimeoutMs(timeoutOverrideMs);
 		const popInterrupt = pushInterruptFrame(Date.now() + budgetMs, cancellation);
-		if (refusePromise) asyncHost.syncDepth++;
+		if (refusePromise === true) asyncHost.syncDepth++;
 		try {
-			return callerContext.run(exportCaller(context, name, owner), () =>
-				invokeExportInContext(context, name, args, owner, refusePromise),
-			);
+			return callerContext.run(exportCaller(context, name, owner), () => {
+				const value = invokeExportInContext(context, name, args, owner, refusePromise);
+				const stopped = runQueuedJobs(context, runtime);
+				if (stopped) throwFromError(stopped, budgetMs, cancellation);
+				return value;
+			});
 		} catch (error) {
 			throw interruptAsLimit(error, budgetMs, cancellation);
 		} finally {
-			if (refusePromise) asyncHost.syncDepth--;
+			if (refusePromise === true) asyncHost.syncDepth--;
 			popInterrupt();
 		}
 	}
@@ -2425,10 +3373,13 @@ export async function createSandboxAsync(
 	): Promise<unknown> {
 		if (cancellation?.cancelled) throw new CancellationError();
 		const budgetMs = callTimeoutMs(timeoutOverrideMs);
-		const popInterrupt = pushInterruptFrame(Date.now() + budgetMs, cancellation);
+		const park = hostClock ? new Park() : undefined;
+		const popInterrupt = pushInterruptFrame(Date.now() + budgetMs, cancellation, park);
 		try {
-			return await callerContext.runAsync(exportCaller(context, name, owner), () =>
-				invokeSuspendable(name, args, owner),
+			return await callerContext.runAsync(
+				exportCaller(context, name, owner),
+				() => invokeSuspendable(name, args, owner),
+				park,
 			);
 		} catch (error) {
 			throw interruptAsLimit(error, budgetMs, cancellation);
@@ -2437,31 +3388,42 @@ export async function createSandboxAsync(
 		}
 	}
 
+	/** Runs the queued promise jobs under a fresh budget, in the caller frame open now. */
+	function runJobs(): void {
+		const popInterrupt = pushInterruptFrame(Date.now() + timeoutMs, cancellation);
+		let stopped;
+		try {
+			stopped = runQueuedJobs(context, runtime);
+		} finally {
+			popInterrupt();
+		}
+		if (stopped) throwFromError(stopped, timeoutMs, cancellation);
+	}
+
 	function setExportOwner(owner: string | null): void {
 		setExportOwnerInContext(context, owner);
 	}
 
+	const hookLimitMs = (hookName: string) => () => callTimeoutMs(effectiveHooks(manifest)[hookName]?.limits?.timeout_ms);
+
 	function fireHook(hookName: string, opts?: FireHookOptions): unknown[] {
-		const depth = callerContext.depth;
-		if (!handlerBudget) {
-			try {
-				return fireHookInContext(context, manifest, hookName, opts);
-			} finally {
-				callerContext.unwindTo(depth);
-			}
-		}
-		const limitMs = callTimeoutMs(effectiveHooks(manifest)[hookName]?.limits?.timeout_ms);
-		const disarm = handlerBudget.arm(limitMs);
-		try {
-			return fireHookInContext(context, manifest, hookName, opts, true);
-		} catch (error) {
-			const stopped = handlerBudget.stopped(error, limitMs);
-			if (stopped !== error) throw stopped;
-			return [];
-		} finally {
-			disarm();
-			callerContext.unwindTo(depth);
-		}
+		return runHookFire(
+			callerContext,
+			handlerBudget,
+			hookLimitMs(hookName),
+			(budgeted) => hostFires.run(hookSubject(hookName, opts), () => fireHookInContext(context, manifest, hookName, opts, budgeted, options.onHookError)),
+			() => [],
+		);
+	}
+
+	function fireHookAsync(hookName: string, opts?: FireHookOptions): Promise<unknown[]> {
+		return runHookFire(
+			callerContext,
+			handlerBudget,
+			hookLimitMs(hookName),
+			(budgeted) => hostFires.run(hookSubject(hookName, opts), () => fireHookAsyncInContext(context, runtime, callerContext, manifest, hookName, opts, budgeted, options.onHookError, () => hostFires.drain(), fireRead(handlerBudget, hookLimitMs(hookName)()))),
+			() => Promise.resolve([]),
+		);
 	}
 
 	function fireFragmentHook(fragmentId: string, lifecycle: string, bindings?: Record<string, unknown>): RawFragmentOp[] {
@@ -2483,9 +3445,10 @@ export async function createSandboxAsync(
 		releaseConsoleSupport(context);
 		releaseCallbackSupport(context);
 		releaseInternals(context);
+		releasePromiseWatches(context);
 		context.dispose();
 		runtime.dispose();
 	}
 
-	return containSurface(context, { execute, executeAsync, debugExecute, evaluateModule, invokeExport, invokeExportAsync, setExportOwner, fireHook, fireFragmentHook, ...(options.hostEvents ? refusedBusSurface(callerContext) : busSurface(bus, callerContext, handlerBudget, callTimeoutMs())), debugSession, releaseRetained, dispose });
+	return containSurface(context, { execute, executeAsync, debugExecute, evaluateModule, invokeExport, invokeExportAsync, setExportOwner, runJobs, exportNames: (owner: string) => exportNamesInContext(context, owner), markModLoad: (owner: string) => markModLoad(context, bus, retained, owner), deprecations, fireHook, fireHookAsync, fireFragmentHook, ...(options.hostEvents ? refusedBusSurface(callerContext) : busSurface(context, runtime, bus, callerContext, options.onHookError, handlerBudget, callTimeoutMs(), hostFires)), debugSession, releaseRetained, dispose });
 }

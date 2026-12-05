@@ -614,12 +614,73 @@ pub struct FragmentHandler {
 
 pub type FragmentEvent = FragmentHandler;
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+/// A binding is whichever of a namespace, an accessor, or a function its
+/// fields first make it, tried in that order, as an untagged enum would. The
+/// choice is made once from the binding's own fields instead of by buffering
+/// it and retrying each shape, so a manifest with thousands of nested
+/// bindings is read in one pass.
+#[derive(Debug, Clone)]
 pub enum Binding {
     Namespace(NamespaceBinding),
     Accessor(AccessorBinding),
     Function(FunctionBinding),
+}
+
+const NO_BINDING_SHAPE: &str = "data did not match any variant of untagged enum Binding";
+
+impl Binding {
+    fn from_json(value: serde_json::Value) -> Option<Binding> {
+        let serde_json::Value::Object(mut fields) = value else {
+            return Binding::from_other(&value);
+        };
+        if let Some(members) = fields.remove("members") {
+            let description = match fields.get("description") {
+                Some(serde_json::Value::String(description)) => Some(description.clone()),
+                _ => None,
+            };
+            let optional = match fields.get("optional") {
+                None | Some(serde_json::Value::Null) => Some(None),
+                Some(serde_json::Value::Bool(optional)) => Some(Some(*optional)),
+                Some(_) => None,
+            };
+            let members = match members {
+                serde_json::Value::Object(members) => members
+                    .into_iter()
+                    .map(|(name, member)| Binding::from_json(member).map(|member| (name, member)))
+                    .collect::<Option<HashMap<String, Binding>>>(),
+                _ => None,
+            };
+            if let (Some(description), Some(optional), Some(members)) = (description, optional, members) {
+                return Some(Binding::Namespace(NamespaceBinding { description, members, optional }));
+            }
+        }
+        let fields = serde_json::Value::Object(fields);
+        if fields.get("accessor").is_some()
+            && let Ok(accessor) = AccessorBinding::deserialize(&fields)
+        {
+            return Some(Binding::Accessor(accessor));
+        }
+        FunctionBinding::deserialize(fields).ok().map(Binding::Function)
+    }
+
+    /// A binding written as something other than an object, which the
+    /// structs can still read positionally from an array.
+    fn from_other(value: &serde_json::Value) -> Option<Binding> {
+        if let Ok(namespace) = NamespaceBinding::deserialize(value) {
+            return Some(Binding::Namespace(namespace));
+        }
+        if let Ok(accessor) = AccessorBinding::deserialize(value) {
+            return Some(Binding::Accessor(accessor));
+        }
+        FunctionBinding::deserialize(value).ok().map(Binding::Function)
+    }
+}
+
+impl<'de> Deserialize<'de> for Binding {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Binding::from_json(value).ok_or_else(|| serde::de::Error::custom(NO_BINDING_SHAPE))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

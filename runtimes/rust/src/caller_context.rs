@@ -12,8 +12,9 @@
 //! runs in a **lane** of its own, seeded with the mod it runs for. Its polls,
 //! and the resumptions an async binding it called hands back, enter that lane,
 //! so attribution follows the logical call rather than the top of a stack.
-//! A continuation that outlives its call finds the lane gone and runs on behalf
-//! of no mod.
+//! A continuation that outlives its call finds the lane gone; the async
+//! binding whose settling resumes it enters the mod that called it, so it is
+//! still credited to that mod.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +34,11 @@ struct Frame {
     /// from its own lane, so a call that parked under it does not leak its
     /// owner into host code that runs meanwhile.
     lent: u32,
+    /// Set by a fence job a fire started from script queued before another
+    /// mod's handler ran under this frame. Jobs queued after the fence cannot
+    /// be told apart from that handler's, so code running under this frame
+    /// from then on has no owner.
+    mixed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -42,6 +48,9 @@ struct State {
     active: u64,
     next_lane: u64,
     next_frame: u64,
+    /// The lane and depth a fire the host started itself dispatches at; see
+    /// [`CallerContext::host_fire`].
+    host_fire: Option<(u64, usize)>,
 }
 
 impl State {
@@ -52,14 +61,19 @@ impl State {
             active: ROOT,
             next_lane: ROOT + 1,
             next_frame: 0,
+            host_fire: None,
         }
+    }
+
+    fn depth(&self) -> usize {
+        self.lanes.get(&self.active).map_or(0, Vec::len)
     }
 
     fn push(&mut self, mod_id: Option<String>, seed: bool) -> (u64, u64) {
         self.next_frame += 1;
         let id = self.next_frame;
         let lane = self.active;
-        self.lanes.entry(lane).or_default().push(Frame { id, mod_id, seed, lent: 0 });
+        self.lanes.entry(lane).or_default().push(Frame { id, mod_id, seed, lent: 0, mixed: false });
         (lane, id)
     }
 
@@ -102,7 +116,29 @@ impl CallerContext {
             .lanes
             .get(&state.active)
             .and_then(|frames| frames.iter().rev().find(|frame| frame.lent == 0))
+            .filter(|frame| !frame.mixed)
             .and_then(|frame| frame.mod_id.clone())
+    }
+
+    /// The frame to fence before entering `handler` for a fire started from
+    /// script: the frame in force, when it belongs to another mod. A fire the
+    /// host started runs each handler's jobs before the next, so it needs none.
+    pub(crate) fn foreign_handler_fence(&self, handler: &Option<String>) -> Option<(u64, u64)> {
+        let state = self.lock();
+        let depth = state.depth();
+        if state.host_fire.is_some_and(|(lane, at)| lane == state.active && at == depth) {
+            return None;
+        }
+        let frame = state.lanes.get(&state.active)?.iter().rev().find(|frame| frame.lent == 0)?;
+        (frame.mod_id != *handler && !frame.mixed).then_some((state.active, frame.id))
+    }
+
+    /// Marks a fenced frame as running jobs no one mod can be credited with.
+    pub(crate) fn mark_mixed(&self, lane: u64, frame: u64) {
+        let mut state = self.lock();
+        if let Some(found) = state.lanes.get_mut(&lane).and_then(|frames| frames.iter_mut().find(|f| f.id == frame)) {
+            found.mixed = true;
+        }
     }
 
     /// Enters `mod_id` until the returned guard is dropped.
@@ -168,7 +204,7 @@ impl CallerContext {
         state.next_lane += 1;
         state.next_frame += 1;
         let frame = state.next_frame;
-        state.lanes.insert(id, vec![Frame { id: frame, mod_id: base, seed: false, lent: 0 }]);
+        state.lanes.insert(id, vec![Frame { id: frame, mod_id: base, seed: false, lent: 0, mixed: false }]);
         state.live.insert(id);
         CallerLane {
             state: self.state.clone(),
@@ -196,8 +232,44 @@ impl CallerContext {
         }
     }
 
+    /// Marks the dispatch about to run as a fire the host started itself,
+    /// outside any call already running, until the guard drops. Leaving a
+    /// handler directly under it runs the jobs that handler queued while its
+    /// frame is still open (see [`leaving_host_handler`](Self::leaving_host_handler)),
+    /// the way a browser runs a microtask checkpoint after each listener of a
+    /// native event. `started` false marks a fire started from script, whose
+    /// handlers' jobs run when the call that started it drains them.
+    pub(crate) fn host_fire(&self, started: bool) -> HostFire {
+        let mut state = self.lock();
+        let next = started.then(|| (state.active, state.depth()));
+        let previous = std::mem::replace(&mut state.host_fire, next);
+        HostFire { state: self.state.clone(), previous }
+    }
+
+    /// Whether the frame on top is a handler of a fire the host started
+    /// itself, about to be left.
+    pub(crate) fn leaving_host_handler(&self) -> bool {
+        let state = self.lock();
+        state
+            .host_fire
+            .is_some_and(|(lane, depth)| lane == state.active && state.depth() == depth + 1)
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Restores the host fire marker in force before [`CallerContext::host_fire`].
+#[must_use = "the marker is restored as soon as the guard drops"]
+pub(crate) struct HostFire {
+    state: Arc<Mutex<State>>,
+    previous: Option<(u64, usize)>,
+}
+
+impl Drop for HostFire {
+    fn drop(&mut self) {
+        lock(&self.state).host_fire = self.previous.take();
     }
 }
 

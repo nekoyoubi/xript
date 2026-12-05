@@ -51,7 +51,8 @@ const INSTALL: &str = r#"
         caller: function () { var current = currentRaw(); return typeof current === 'string' ? current : null; },
         enter: function (owner) { enterRaw(typeof owner === 'string' ? owner : null); },
         leave: function () { leaveRaw(); },
-        satisfies: function (capability) { return satisfiesRaw(toText(capability)) === true; }
+        satisfies: function (capability) { return satisfiesRaw(toText(capability)) === true; },
+        report: config.report ? function (event, owner, name, message, stack) { config.report(event, owner, name, message, stack); } : undefined
     });
     var token = config.token;
     var events = installGlobal ? globalThis.events : undefined;
@@ -60,11 +61,14 @@ const INSTALL: &str = r#"
     internals.bus = objectFreeze({ api: api });
     internals.busServe = function () { return api.serveInbox(token); };
     internals.busCancelOwned = function (owner) { return api.cancelOwned(token, owner); };
+    internals.busCheckpoint = function (owner) { return api.checkpoint(token, owner); };
+    internals.busRollback = function (checkpoint) { return api.rollback(token, checkpoint); };
+    internals.busRelease = function (checkpoint) { api.release(token, checkpoint); };
     internals.busDeclare = function (entry) {
         try {
-            return { ok: api.declare(token, entry) };
+            return { __proto__: null, ok: api.declare(token, entry) };
         } catch (e) {
-            return { err: toText(e && e.message) };
+            return { __proto__: null, err: toText(e && e.message) };
         }
     };
     internals.busSubscribed = function (modId) {
@@ -96,18 +100,6 @@ pub(crate) fn bus_token() -> String {
         token.push_str(&format!("{:016x}", hasher.finish()));
     }
     token
-}
-
-/// Whether the kernel should assign the `events` global. A runtime that
-/// declares no events and has a top-level binding named `events` never
-/// installed the global before the bus existed, so the binding keeps the name.
-pub(crate) fn installs_global(manifest: &Manifest) -> bool {
-    let declares_events = manifest.events.as_ref().is_some_and(|events| !events.is_empty());
-    let binding_named_events = manifest
-        .bindings
-        .as_ref()
-        .is_some_and(|bindings| bindings.contains_key("events"));
-    declares_events || !binding_named_events
 }
 
 /// Refuses construction in host events mode unless the manifest declares a
@@ -149,9 +141,10 @@ pub(crate) fn install<'js>(
     token: &str,
     peer: Option<&Seat>,
     host_events: bool,
+    on_hook_error: Option<&crate::hook_error::HookErrorSink>,
 ) -> Result<()> {
     let engine = |e: rquickjs::Error| XriptError::Engine(e.to_string());
-    let kernel: Function = ctx.eval(KERNEL).map_err(engine)?;
+    let kernel: Function = crate::bytecode::eval_internal(ctx, KERNEL).map_err(engine)?;
     let events_json = serde_json::to_string(manifest.events.as_deref().unwrap_or(&[]))?;
 
     let current = {
@@ -160,11 +153,21 @@ pub(crate) fn install<'js>(
     };
     let enter = {
         let caller = caller.clone();
-        Function::new(ctx.clone(), move |owner: Option<String>| caller.push(owner)).map_err(engine)?
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, owner: Option<String>| {
+            crate::dispatch::fence_foreign_handler(&ctx, &caller, &owner);
+            caller.push(owner)
+        })
+        .map_err(engine)?
     };
     let leave = {
         let caller = caller.clone();
-        Function::new(ctx.clone(), move || caller.pop()).map_err(engine)?
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
+            if caller.leaving_host_handler() {
+                crate::sandbox::drain_jobs(&ctx);
+            }
+            caller.pop()
+        })
+        .map_err(engine)?
     };
     let satisfies = {
         let granted = granted.clone();
@@ -183,12 +186,42 @@ pub(crate) fn install<'js>(
     config.set("token", token).map_err(engine)?;
     config.set("encode", encode).map_err(engine)?;
     config.set("events", events_json).map_err(engine)?;
-    config.set("installGlobal", installs_global(manifest) && !host_events).map_err(engine)?;
+    config.set("installGlobal", !host_events).map_err(engine)?;
 
     let peer_object = match peer {
         Some(seat) => Some(peer_object(ctx, seat, caller).map_err(engine)?),
         None => None,
     };
+
+    let report = match on_hook_error {
+        Some(sink) => {
+            let sink = sink.clone();
+            Some(
+                Function::new(
+                    ctx.clone(),
+                    move |event: String, owner: Option<String>, name: String, message: String, stack: Option<String>| {
+                        crate::hook_error::send(
+                            Some(&sink),
+                            &crate::hook_error::HookError {
+                                kind: crate::hook_error::HookErrorKind::Event,
+                                id: event,
+                                phase: None,
+                                mod_id: owner,
+                                name,
+                                message,
+                                stack,
+                            },
+                        );
+                    },
+                )
+                .map_err(engine)?,
+            )
+        }
+        None => None,
+    };
+    if let Some(report) = report {
+        config.set("report", report).map_err(engine)?;
+    }
 
     crate::internals::run::<_, ()>(
         ctx,
@@ -285,7 +318,7 @@ fn ask_function<'js>(
             let governing = budget();
             let deadline = governing
                 .iter()
-                .map(|frame| frame.deadline)
+                .map(|frame| frame.expires_at())
                 .min()
                 .unwrap_or_else(|| std::time::Instant::now() + UNGOVERNED_WAIT);
             let spent = move || -> Result<u64> {
@@ -297,11 +330,15 @@ fn ask_function<'js>(
             };
             let waiting = crate::sandbox::AwaitAnswer::new(hub.clone(), ticket, deadline, spent);
             let lane = caller.active_lane();
+            let owner = caller.current();
             let caller = caller.clone();
             let settle_ctx = ctx.clone();
+            let work = crate::sandbox::HostWork::of(&ctx).map(|work| work.begin());
             ctx.spawn(async move {
+                let _work = work;
                 let message = waiting.await.unwrap_or_else(|_| "stop".to_string());
                 let _lane = caller.activate(lane);
+                let _owner = caller.enter(owner);
                 let _ = answer.call::<_, ()>((message,));
                 crate::sandbox::drain_jobs(&settle_ctx);
             });

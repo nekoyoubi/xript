@@ -89,7 +89,8 @@ impl Drop for Reentered {
     }
 }
 
-/// Runs `body` on the held context `raw`.
+/// Runs `body` on the held context `raw`. Script may run anywhere in `body`,
+/// so a binding call open on this thread stops counting host time for all of it.
 ///
 /// # Safety
 ///
@@ -99,6 +100,7 @@ pub(crate) unsafe fn with_held<R>(raw: NonNull<qjs::JSContext>, body: impl for<'
     // SAFETY: the caller guarantees the lock is held for the whole call, and
     // the `Ctx` cannot outlive `body`.
     let ctx = unsafe { Ctx::from_raw(raw) };
+    let _script = crate::host_time::script_runs(raw.as_ptr() as usize);
     let _reentered = Reentered::enter();
     let _entry = crate::stack_guard::enter(&ctx);
     body(ctx.clone())

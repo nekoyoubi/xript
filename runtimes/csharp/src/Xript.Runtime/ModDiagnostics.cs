@@ -20,6 +20,20 @@ public enum EntryErrorPolicy
     Report,
 }
 
+/// <summary>
+/// What <see cref="XriptRuntime.LoadMod"/> does, once a mod's entry has run, about a fill that
+/// names an export the entry never registered: a fragment handler, a hook fill, or a command
+/// fill. Set through <see cref="RuntimeOptions.ExportRefs"/>; unset checks nothing at load.
+/// </summary>
+public enum ExportRefPolicy
+{
+    /// <summary><c>LoadMod</c> throws a <see cref="ModEntryException"/> naming the mod and every missing export, and the mod is not registered.</summary>
+    Throw,
+
+    /// <summary>Each dangling reference is a <c>missing-export</c> diagnostic on <see cref="ModInstance.Diagnostics"/>, and the mod loads.</summary>
+    Report,
+}
+
 /// <summary>The codes a load-time mod diagnostic carries. Held to <c>spec/mod-load-tests.json</c>.</summary>
 public static class ModDiagnosticCodes
 {
@@ -40,11 +54,20 @@ public static class ModDiagnosticCodes
 
     /// <summary>A fragment declares handlers under the deprecated <c>events</c> key. Reported once per mod.</summary>
     public const string DeprecatedEventsAlias = "deprecated-events-alias";
+
+    /// <summary>A fill names an export the mod's entry never registered. Raised under the export reference policy, once per reference.</summary>
+    public const string MissingExport = "missing-export";
+
+    /// <summary>
+    /// A classic entry script declares the same top-level function more than once, so the last
+    /// declaration answers every call. Never refuses a load.
+    /// </summary>
+    public const string DuplicateDeclaration = "duplicate-declaration";
 }
 
 public enum ModDiagnosticSeverity
 {
-    /// <summary>An entry that did not run.</summary>
+    /// <summary>An entry that did not run, or a fill naming an export that does not exist.</summary>
     Error,
 
     /// <summary>A mod that loaded, but likely not as its author meant.</summary>
@@ -60,9 +83,24 @@ public sealed record ModDiagnostic(string Code, ModDiagnosticSeverity Severity, 
     /// <summary>The fragment fill, for fragment diagnostics.</summary>
     public string? FragmentId { get; init; }
 
-    /// <summary>The fill field the finding is about, e.g. <c>source</c> or <c>events</c>.</summary>
+    /// <summary>The fill field the finding is about, e.g. <c>source</c>, <c>events</c>, or <c>handler</c>.</summary>
     public string? Field { get; init; }
+
+    /// <summary>The slot the fill targets, for <c>missing-export</c>.</summary>
+    public string? Slot { get; init; }
+
+    /// <summary>The export the fill names, for <c>missing-export</c>.</summary>
+    public string? Export { get; init; }
+
+    /// <summary>The declared name, for <c>duplicate-declaration</c>.</summary>
+    public string? Name { get; init; }
+
+    /// <summary>The 1-based line of each declaration, for <c>duplicate-declaration</c>.</summary>
+    public IReadOnlyList<int>? Lines { get; init; }
 }
+
+/// <summary>One place a fill names an export of its own mod.</summary>
+internal sealed record ExportReference(string Slot, string Export, string Field, string? FragmentId);
 
 public static class ModDiagnostics
 {
@@ -134,6 +172,76 @@ public static class ModDiagnostics
 
         return diagnostics;
     }
+
+    /// <summary>
+    /// Every export reference a mod's fills make, in a fixed order shared by every runtime:
+    /// fragment handlers in fragment order (the effective list, so <c>handlers</c> when both it
+    /// and the deprecated <c>events</c> are present), then hook fills, then command fills.
+    /// </summary>
+    internal static List<ExportReference> ExportReferences(
+        IReadOnlyList<FragmentDeclaration> fragments,
+        IReadOnlyList<HookFillDecl> hookFills,
+        IReadOnlyList<CommandFill> commandFills)
+    {
+        var references = new List<ExportReference>();
+        foreach (var fragment in fragments)
+        {
+            var field = fragment.Handlers is not null ? "handlers" : "events";
+            foreach (var entry in fragment.ResolveHandlers())
+                references.Add(new ExportReference(fragment.Slot, entry.Handler, field, fragment.Id));
+        }
+        foreach (var fill in hookFills)
+            references.Add(new ExportReference(fill.Hook, fill.Handler, "handler", null));
+        foreach (var fill in commandFills)
+            references.Add(new ExportReference(fill.Slot, fill.Handler, "handler", null));
+        return references;
+    }
+
+    internal static ModDiagnostic MissingExport(string modName, ExportReference reference)
+    {
+        var where = reference.FragmentId is not null
+            ? $"fragment \"{reference.FragmentId}\" in slot \"{reference.Slot}\""
+            : $"slot \"{reference.Slot}\"";
+        return new ModDiagnostic(
+            ModDiagnosticCodes.MissingExport,
+            ModDiagnosticSeverity.Error,
+            modName,
+            $"mod \"{modName}\" names export \"{reference.Export}\" in {where}, but its entry never registered it")
+        {
+            Slot = reference.Slot,
+            Export = reference.Export,
+            Field = reference.Field,
+            FragmentId = reference.FragmentId,
+        };
+    }
+
+    /// <summary>The message a refused mod's error carries: the mod and each missing export, once, in reference order.</summary>
+    internal static string MissingExportsMessage(string modName, IEnumerable<ExportReference> missing) =>
+        $"mod \"{modName}\" names exports its entry never registered: {string.Join(", ", missing.Select(r => r.Export).Distinct())}";
+
+    internal static (string Message, string Replacement) UncheckedExportRefNotice(string modName, string exportName) => (
+        $"mod \"{modName}\" names export \"{exportName}\", which its entry never registered, so every call to it fails",
+        "Set the export reference policy (exportRefs, export_refs, ExportRefs): throw refuses such a mod at load, report records each missing export on its diagnostics.");
+
+    internal static ModDiagnostic DuplicateDeclaration(string modName, string script, string name, IReadOnlyList<int> lines) =>
+        new(
+            ModDiagnosticCodes.DuplicateDeclaration,
+            ModDiagnosticSeverity.Warning,
+            modName,
+            $"entry script \"{script}\" of mod \"{modName}\" declares function \"{name}\" more than once at the top level " +
+            $"(lines {string.Join(", ", lines)}), so the last declaration answers every call, including calls written above it")
+        {
+            Script = script,
+            Name = name,
+            Lines = lines,
+        };
+
+    /// <summary>The message a top-level <c>var</c> over a host binding refuses the entry with.</summary>
+    internal static string VarOverBindingMessage(string name) =>
+        $"'{name}' is read-only: it is a host binding, and a top-level var cannot redeclare it";
+
+    internal static string VarOverBuiltinMessage(string name) =>
+        $"'{name}' is a runtime global and is read-only, and a top-level var cannot redeclare it";
 }
 
 /// <summary>

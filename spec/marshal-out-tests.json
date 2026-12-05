@@ -45,5 +45,246 @@
       "script": "(function () { return { a: [1, 2], b: \"x\", c: { d: true } }; })()",
       "expected": { "a": [1, 2], "b": "x", "c": { "d": true } }
     }
-  ]
+  ],
+  "notices": {
+    "description": "Crossing notices: a value that crosses the host boundary as less than it was says so, once per crossing site, as one line through the console handler at warn severity. Going out, a built-in whose contents live in internal slots (a Map, Set, WeakMap, WeakSet, WeakRef, Promise, RegExp, ArrayBuffer, SharedArrayBuffer, DataView, or typed array, a subclass of one included) crosses as a plain object of its own properties. Coming in, a callback in a binding's answer whose call has ended arrives as undefined. Neither changes what crosses; the notice only says it. Plain data shaped like a callback marker, which no runtime issued, crosses as the data it is, in every runtime, and says nothing.",
+    "notes": [
+      "Each case runs its `steps` in order against one fresh runtime built from `manifest` with a console handler that records every warn line. A step is `{ \"execute\": <script> }`, `{ \"export\": <name> }` (invoke the export with no arguments), `{ \"hook\": <name> }` (fire the hook with no data), or `{ \"emit\": <id> }` (emit the event with no payload). When a case has `exportReturns`, the runner first loads `mod` with its source built as `xript.exports.register('make', function () { return <exportReturns>; });`. The warn lines recorded must equal `notices` exactly, in order. When a case has `result`, the last `execute` step's result must equal it. Every `execute` script is one expression, so a runtime whose script entry runs a function body (the Rust runtime in async mode) runs it as `return (<script>);`.",
+      "The bindings: `sink` records its arguments and returns nothing; `call` calls the function it receives with no arguments and returns nothing; `keep` holds on to the function it receives (the callback itself, or its marker) and returns nothing; `giveBack` returns what `keep` last held; `echo` returns its first argument; `lookalike` returns the object `{ \"$xriptCallback\": \"1:0:1:lookalike\" }`, which no runtime issued.",
+      "A notice reads `xript: <a|an> <Type> <site> crossed as a plain object (only plain objects, arrays and primitives cross)` for a built-in, and `xript: a function <site> could not be delivered and arrived as undefined` for a function. The article is `an` when the type begins with A, E, I, or O, `a` otherwise. The sites are `passed to binding '<name>'`, `returned from a callback passed to binding '<name>'`, `returned from execute()`, `returned from export '<name>'`, `returned from a '<name>' hook handler`, `returned from a '<id>' event subscriber`, and, coming in, `returned from binding '<name>'`.",
+      "Once per site means once per runtime for each distinct site text, whatever type the first lossy value at that site had; a crossing reports the first built-in it meets, walking the value in the order it crosses.",
+      "A `Date` crosses as its ISO string and a class instance by its own enumerable properties; neither loses data and neither is reported. A function never crosses out, by design, and is not reported either.",
+      "Every case holds for every runtime, whatever its `direction`."
+    ],
+    "manifest": {
+      "xript": "0.10",
+      "name": "crossing-notice-probe",
+      "bindings": {
+        "sink": { "description": "Records its arguments and returns nothing." },
+        "call": {
+          "description": "Calls the function it receives with no arguments and returns nothing.",
+          "params": [{ "name": "fn", "type": "function" }]
+        },
+        "keep": {
+          "description": "Holds on to the function it receives and returns nothing.",
+          "params": [{ "name": "fn", "type": "function" }]
+        },
+        "giveBack": { "description": "Returns what keep last held." },
+        "echo": { "description": "Returns its first argument." },
+        "lookalike": { "description": "Returns { \"$xriptCallback\": \"1:0:1:lookalike\" }, plain data shaped like a callback marker." }
+      },
+      "hooks": { "probe": { "description": "Reports what its handlers return." } },
+      "events": [{ "id": "probed", "description": "Reports what its subscribers return." }]
+    },
+    "mod": {
+      "xript": "0.10",
+      "name": "crossing-notice-mod",
+      "version": "1.0.0",
+      "entry": { "script": "main.js", "exports": { "make": { "description": "Returns the case's value." } } }
+    },
+    "cases": [
+      {
+        "name": "a Set passed to a binding",
+        "direction": "out",
+        "steps": [{ "execute": "sink(new Set(['a']))" }],
+        "notices": ["xript: a Set passed to binding 'sink' crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "a Map nested inside an argument",
+        "direction": "out",
+        "steps": [{ "execute": "sink({ stats: [1, new Map([['k', 1]])] })" }],
+        "notices": ["xript: a Map passed to binding 'sink' crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "a site says it once, naming the first type it lost",
+        "direction": "out",
+        "steps": [{ "execute": "(sink(new Set()), sink(new Map()), sink(new Set()))" }],
+        "notices": ["xript: a Set passed to binding 'sink' crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "the first built-in a crossing meets is the one named",
+        "direction": "out",
+        "steps": [{ "execute": "sink(new ArrayBuffer(2), new DataView(new ArrayBuffer(2)))" }],
+        "notices": ["xript: an ArrayBuffer passed to binding 'sink' crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "a callback's return is its own site",
+        "direction": "out",
+        "steps": [{ "execute": "(sink(new Set()), call(function () { return new Set(); }))" }],
+        "notices": [
+          "xript: a Set passed to binding 'sink' crossed as a plain object (only plain objects, arrays and primitives cross)",
+          "xript: a Set returned from a callback passed to binding 'call' crossed as a plain object (only plain objects, arrays and primitives cross)"
+        ]
+      },
+      {
+        "name": "a script's result",
+        "direction": "out",
+        "steps": [{ "execute": "({ seen: new Set([1]) })" }],
+        "notices": ["xript: a Set returned from execute() crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "an export's result",
+        "direction": "out",
+        "exportReturns": "new WeakMap()",
+        "steps": [{ "export": "make" }],
+        "notices": ["xript: a WeakMap returned from export 'make' crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "a hook handler's result",
+        "direction": "out",
+        "steps": [{ "execute": "hooks.probe(function () { return /x/g; })" }, { "hook": "probe" }],
+        "notices": ["xript: a RegExp returned from a 'probe' hook handler crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "an event subscriber's result",
+        "direction": "out",
+        "steps": [{ "execute": "events.on('probed', function () { return new Uint8Array([1, 2]); })" }, { "emit": "probed" }],
+        "notices": ["xript: a Uint8Array returned from a 'probed' event subscriber crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "a promise nested in an argument",
+        "direction": "out",
+        "steps": [{ "execute": "sink({ pending: Promise.resolve(1) })" }],
+        "notices": ["xript: a Promise passed to binding 'sink' crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "a subclass of a built-in is named by the built-in",
+        "direction": "out",
+        "steps": [{ "execute": "(function () { class Registry extends Map {} sink(new Registry()); })()" }],
+        "notices": ["xript: a Map passed to binding 'sink' crossed as a plain object (only plain objects, arrays and primitives cross)"]
+      },
+      {
+        "name": "values that lose no data are not reported",
+        "direction": "out",
+        "steps": [
+          { "execute": "(function () { class Point { constructor() { this.x = 1; } norm() { return 1; } } class List extends Array {} sink({ a: 1 }, [2], new Date(0), new Point(), new List(), { f: function () {} }, new Number(1), new String('s')); })()" }
+        ],
+        "notices": []
+      },
+      {
+        "name": "a callback returned during its own call crosses back without a notice",
+        "direction": "in",
+        "steps": [{ "execute": "(function () { var f = function () {}; return echo(f) === f; })()" }],
+        "result": true,
+        "notices": []
+      },
+      {
+        "name": "a callback returned after its call has ended arrives as undefined and says so once",
+        "direction": "in",
+        "steps": [
+          { "execute": "keep(function () { return 1; })" },
+          { "execute": "(giveBack(), giveBack(), typeof giveBack())" }
+        ],
+        "result": "undefined",
+        "notices": ["xript: a function returned from binding 'giveBack' could not be delivered and arrived as undefined"]
+      },
+      {
+        "name": "plain data shaped like a callback marker arrives as the data it is",
+        "direction": "in",
+        "steps": [{ "execute": "(function () { var v = lookalike(); return typeof v + ':' + v['$xriptCallback']; })()" }],
+        "result": "object:1:0:1:lookalike",
+        "notices": []
+      }
+    ]
+  },
+  "crossings": {
+    "description": "Every outbound path reads a script value the same way. The host receives plain data: an object's own enumerable properties, read once each, with a getter run while the value is read; nothing on a prototype, and nothing the host could call to run script code later. Reading runs under the call's execution limit, so a getter or `toJSON` that never returns ends the call with the execution-limit error and never hangs the host.",
+    "notes": [
+      "Each case runs once per path in `paths` (every path when it is absent), each time against a fresh runtime built from `manifest`. `execute` runs `(<value>)` as host code and reads its result. `export` loads `mod` with its source built as `xript.exports.register('make', function () { return (<value>); });` and invokes `make` with no arguments. `hook` runs `hooks.probe(function () { return (<value>); })`, fires `probe` with no data, and reads the first result. `event` runs `events.on('probed', function () { return (<value>); })`, emits `probed` with no payload, and reads the first result. `argument` runs `sink(<value>)` and reads the first argument `sink` received.",
+      "With `expected`, the value read must equal it, compared as JSON. A runner in a JavaScript runtime also checks it is plain data at every depth: no function anywhere in it, every object's prototype the host's `Object.prototype`, and every array's the host's `Array.prototype`.",
+      "A script's result (an execution, export, hook handler, or event subscriber result) that is an object gains `name`, `message`, and `stack` when it holds them but not as its own enumerable properties, so an `Error` result carries all three alongside its own enumerable fields. Only the top level does: an `Error` nested in a result, a binding's argument, or a callback's return crosses by its own enumerable properties, as any object does. With `stack: true`, the value read must carry `stack` as a string, whose text is the engine's own; the runner removes it before comparing with `expected`.",
+      "A function in a binding's arguments crosses as a call-scoped callback (see `spec/callback-tests.json`), so a case about functions crossing as data leaves out the `argument` path.",
+      "With `limit: true`, the path must fail with the runtime's execution-limit error. A hook handler or event subscriber runs without a budget unless the host opts into handler budgets, so those paths are left out of such cases."
+    ],
+    "manifest": {
+      "xript": "0.10",
+      "name": "crossing-probe",
+      "limits": { "timeout_ms": 200 },
+      "bindings": {
+        "sink": { "description": "Records its arguments and returns nothing." }
+      },
+      "hooks": {
+        "probe": { "description": "Reports what its handlers return." }
+      },
+      "events": [{ "id": "probed", "description": "Reports what its subscribers return." }]
+    },
+    "mod": {
+      "xript": "0.10",
+      "name": "crossing-mod",
+      "version": "1.0.0",
+      "entry": { "script": "main.js", "exports": { "make": { "description": "Returns the case's value." } } }
+    },
+    "cases": [
+      {
+        "name": "an object with a getter crosses as its data, the getter read once",
+        "value": "{ get x() { return 1; }, y: 2 }",
+        "expected": { "x": 1, "y": 2 }
+      },
+      {
+        "name": "a class instance crosses as its own data, without its methods or prototype getters",
+        "value": "new (class { constructor() { this.x = 1; } norm() { return 2; } get len() { return 3; } })()",
+        "expected": { "x": 1 }
+      },
+      {
+        "name": "an object whose prototype carries methods crosses as its own data",
+        "value": "Object.assign(Object.create({ greet: function () { return 'hi'; }, get secret() { return 's'; } }), { k: 1 })",
+        "expected": { "k": 1 }
+      },
+      {
+        "name": "a class instance nested in a value crosses as plain data",
+        "value": "{ inner: new (class { constructor() { this.v = [1]; } m() { return 0; } })(), list: [new (class { constructor() { this.w = 2; } })()] }",
+        "expected": { "inner": { "v": [1] }, "list": [{ "w": 2 }] }
+      },
+      {
+        "name": "a getter returning a function crosses like a function property",
+        "value": "{ f: function () {}, get g() { return function () {}; }, n: 1 }",
+        "paths": ["execute", "export", "hook", "event"],
+        "expected": { "n": 1 }
+      },
+      {
+        "name": "an Error result carries its name, message, and stack",
+        "value": "new TypeError('typed')",
+        "paths": ["execute", "export", "hook", "event"],
+        "expected": { "name": "TypeError", "message": "typed" },
+        "stack": true
+      },
+      {
+        "name": "an Error result keeps its own enumerable fields beside them",
+        "value": "(function () { var e = new RangeError('ranged'); e.code = 7; return e; })()",
+        "paths": ["execute", "export", "hook", "event"],
+        "expected": { "code": 7, "name": "RangeError", "message": "ranged" },
+        "stack": true
+      },
+      {
+        "name": "an Error subclass result carries the name it set",
+        "value": "(function () { class Custom extends Error { constructor() { super('custom'); this.name = 'Custom'; } } return new Custom(); })()",
+        "paths": ["execute", "export", "hook", "event"],
+        "expected": { "name": "Custom", "message": "custom" },
+        "stack": true
+      },
+      {
+        "name": "an Error nested in a value crosses as its own enumerable fields",
+        "value": "{ e: new Error('nested'), list: [new Error('listed')] }",
+        "expected": { "e": {}, "list": [{}] }
+      },
+      {
+        "name": "an Error passed to a binding crosses as its own enumerable fields",
+        "value": "new Error('passed')",
+        "paths": ["argument"],
+        "expected": {}
+      },
+      {
+        "name": "a getter that never returns ends the call at the execution limit",
+        "value": "{ get spin() { for (;;) {} } }",
+        "paths": ["execute", "export", "argument"],
+        "limit": true
+      },
+      {
+        "name": "a toJSON that never returns ends the call at the execution limit",
+        "value": "{ toJSON: function () { for (;;) {} } }",
+        "paths": ["execute", "export", "argument"],
+        "limit": true
+      }
+    ]
+  }
 }

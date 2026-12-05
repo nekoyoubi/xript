@@ -74,10 +74,9 @@ public class CommandCorpusTests
                 Assert.Single(mod!.Fragments);
                 break;
             case "data":
-                // this runtime has no data-fill channel: a non-reserved opaque fill is read as a
-                // fragment declaration and refused for want of a format. The corpus fact under
-                // test is that it was not read as a command, which is asserted above.
-                Assert.NotNull(failure);
+                Assert.Null(failure);
+                Assert.Empty(mod!.Fragments);
+                Assert.Single(mod.Data["target"]);
                 break;
             default:
                 Assert.Fail($"unhandled expected kind '{expected}'");

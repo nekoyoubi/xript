@@ -35,7 +35,7 @@ pub(crate) const INTRINSICS: &str = r#"
     var TypeErrorCtor = TypeError;
     var toText = String;
     function put(target, key, value) {
-        defineProperty(target, key, { value: value, writable: true, enumerable: true, configurable: true });
+        defineProperty(target, key, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
     }
     function append(list, value) {
         put(list, list.length, value);
@@ -52,7 +52,7 @@ unsafe impl<'js> JsLifetime<'js> for Internals<'js> {
 
 /// Creates the internals object. Runs first at construction.
 pub(crate) fn install(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-    let object: Object = ctx.eval("Object.create(null)")?;
+    let object: Object = crate::bytecode::eval_internal(ctx, "Object.create(null)")?;
     let _ = ctx.store_userdata(Internals(object));
     Ok(())
 }
@@ -73,6 +73,8 @@ pub(crate) fn get<'js, V: FromJs<'js>>(ctx: &Ctx<'js>, name: &str) -> rquickjs::
 /// Compiles `body` as the body of a function whose first parameter is the
 /// internals object and whose further parameters are `params`, with
 /// [`INTRINSICS`] in scope, and calls it with the internals object and `args`.
+/// `params` and `body` are fixed text the runtime ships; anything that varies
+/// travels in `args`.
 pub(crate) fn run<'js, A: IntoArgs<'js>, R: FromJs<'js>>(
     ctx: &Ctx<'js>,
     params: &str,
@@ -80,7 +82,10 @@ pub(crate) fn run<'js, A: IntoArgs<'js>, R: FromJs<'js>>(
     args: A,
 ) -> rquickjs::Result<R> {
     let separator = if params.is_empty() { "" } else { ", " };
-    let installer: Function = ctx.eval(format!("(function (internals{separator}{params}) {{{INTRINSICS}{body}\n}})"))?;
+    let installer: Function = crate::bytecode::eval_internal(
+        ctx,
+        &format!("(function (internals{separator}{params}) {{{INTRINSICS}{body}\n}})"),
+    )?;
     let mut call = rquickjs::function::Args::new(ctx.clone(), args.num_args() + 1);
     call.push_arg(of(ctx)?)?;
     args.into_args(&mut call)?;

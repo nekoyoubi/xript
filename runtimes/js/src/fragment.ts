@@ -11,6 +11,7 @@ import {
 	escapeAttrValue,
 	escapeHtml,
 	isAllowedAttribute,
+	matchesJsonType,
 	nodeDefinition,
 	propTypeLookup,
 	projectsToHtml,
@@ -49,6 +50,7 @@ import {
 	type SanitizedFragment,
 	type Sink,
 	type ExpressionKind,
+	type ExprValue,
 	type TextSegment,
 } from "@xriptjs/sanitize";
 import { grantedSatisfies } from "./capabilities.js";
@@ -853,15 +855,26 @@ export function propSink(declaration: PropDefinition | undefined): Sink {
  * says applies. Under the built-in HTML vocabulary the prop name itself names the sink
  * (`href`/`src` are URIs, `style` is CSS); under a host-declared vocabulary the prop's
  * `sink` keyword does. Returns `null` when the value is rejected.
+ *
+ * `typed` is the same value before it was rendered to a string. A declared prop with the
+ * inert `text` sink whose `type` leaves out `"string"` takes `typed` instead of `value`
+ * when `typed` matches that type, so a number prop receives `0.62` rather than `"0.62"`.
  */
 export function routePropValue(
 	profile: FormatProfile,
 	nodeName: string,
 	prop: string,
 	value: PropValue,
+	typed?: PropValue,
 ): PropValue | null {
-	const routed = routePropValueDetailed(profile, nodeName, prop, value);
+	const routed = routePropValueDetailed(profile, nodeName, prop, value, typed);
 	return routed.accepted ? routed.value : null;
+}
+
+function typedReading(declared: PropDefinition, typed: PropValue | undefined): typed is PropValue {
+	if (typed === undefined || declared.type === undefined) return false;
+	const types = Array.isArray(declared.type) ? declared.type : [declared.type];
+	return !types.includes("string") && matchesJsonType(typed, types);
 }
 
 /**
@@ -878,6 +891,7 @@ export function routePropValueDetailed(
 	nodeName: string,
 	prop: string,
 	value: PropValue,
+	typed?: PropValue,
 ): PropRouteResult {
 	const settle = (routed: PropValue | null): PropRouteResult =>
 		routed === null ? { accepted: false, reason: "rejected" } : { accepted: true, value: routed };
@@ -890,7 +904,9 @@ export function routePropValueDetailed(
 			? definition.props[prop]
 			: undefined;
 		if (!declared) return { accepted: false, reason: "undeclared" };
-		return settle(applySink(propSink(declared), value, profile.schemes));
+		const sink = propSink(declared);
+		if (sink === "text" && typedReading(declared, typed)) return { accepted: true, value: typed };
+		return settle(applySink(sink, value, profile.schemes));
 	}
 
 	if (!speaksHtml(profile)) return { accepted: false, reason: "undeclared" };
@@ -1118,18 +1134,27 @@ function bindRefusal(
  * path resolved to `undefined`, writes nothing, so the fragment's authored fallback
  * survives. An expression always writes, because a computed result has no absent state
  * to fall back from.
+ *
+ * `typed` is the value before rendering. Whether it reaches the node instead of
+ * `rendered` depends on what the target prop declares; see `routePropValue`.
  */
-function bindValue(source: string, bindings: Record<string, unknown>): string | null {
+function bindValue(
+	source: string,
+	bindings: Record<string, unknown>,
+): { rendered: string; typed: ExprValue } | null {
 	const parsed = parseExpressionCached(source);
 	if (parsed.ok && parsed.expression.kind === "expression") {
-		return renderValue(evaluateAst(parsed.expression.ast, bindings));
+		const typed = evaluateAst(parsed.expression.ast, bindings);
+		return { rendered: renderValue(typed), typed };
 	}
 	const name = parsed.ok
 		? (parsed.expression.ast as { t: "name"; name: string }).name
 		: source;
 	if (!Object.prototype.hasOwnProperty.call(bindings, name)) return null;
 	const value = bindings[name];
-	return value === undefined ? null : renderValue(toExprValue(value));
+	if (value === undefined) return null;
+	const typed = toExprValue(value);
+	return { rendered: renderValue(typed), typed };
 }
 
 function bindNode(
@@ -1161,9 +1186,9 @@ function bindNode(
 		if (written !== null) {
 			const target = bindTarget(ctx.profile, node);
 			if (target === "children") {
-				children = [{ kind: "text", value: written }];
+				children = [{ kind: "text", value: written.rendered }];
 			} else {
-				const routed = routePropValueDetailed(ctx.profile, node.name, target, written);
+				const routed = routePropValueDetailed(ctx.profile, node.name, target, written.rendered, written.typed);
 				if (routed.accepted) props[target] = routed.value;
 				else ctx.diagnostics.push(bindRefusal(node.name, target, routed.reason, path));
 			}
@@ -1343,6 +1368,11 @@ export interface ModInstance {
 	 * that did not run is recorded here instead of thrown.
 	 */
 	readonly diagnostics: ModDiagnostic[];
+	/**
+	 * The names the mod registered in its own export namespace once its entry ran, in
+	 * registration order. Empty for a mod with no entry, or one whose entry did not run.
+	 */
+	readonly exports: readonly string[];
 	updateBindings(data: Record<string, unknown>): FragmentUpdateResult[];
 	dispose(): void;
 }
@@ -1393,6 +1423,7 @@ export function createModInstance(
 		data: options.dataFills ?? {},
 		commandFills: options.commandFills ?? [],
 		diagnostics,
+		exports: Object.freeze([]),
 
 		updateBindings(data: Record<string, unknown>): FragmentUpdateResult[] {
 			return fragments.map(f => f.getContent(data));

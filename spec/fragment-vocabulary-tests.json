@@ -3809,5 +3809,1955 @@
 			"strippedElements": [],
 			"strippedAttributes": []
 		}
+	},
+	{
+		"description": "data-bind keeps an array value in an array-typed prop",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Board\",{\"data-bind\":\"jobs\"}]]",
+		"bindings": {
+			"jobs": [
+				{
+					"id": "a",
+					"done": false
+				},
+				{
+					"id": "b",
+					"done": true
+				}
+			]
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Board",
+					"props": {
+						"data-bind": "jobs"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Board",
+						"props": {
+							"data-bind": "jobs",
+							"cards": [
+								{
+									"id": "a",
+									"done": false
+								},
+								{
+									"id": "b",
+									"done": true
+								}
+							]
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind keeps an object value in an object-typed prop",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Panel\",{\"data-bind\":\"info\"}],[\"Panel\",{\"data-bind\":\"info.owner\"}]]",
+		"bindings": {
+			"info": {
+				"title": "Queue",
+				"size": 2,
+				"owner": {
+					"name": "ops"
+				}
+			}
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Panel",
+					"props": {
+						"data-bind": "info"
+					},
+					"children": []
+				},
+				{
+					"name": "Panel",
+					"props": {
+						"data-bind": "info.owner"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Panel",
+						"props": {
+							"data-bind": "info",
+							"meta": {
+								"title": "Queue",
+								"size": 2,
+								"owner": {
+									"name": "ops"
+								}
+							}
+						},
+						"children": []
+					},
+					{
+						"name": "Panel",
+						"props": {
+							"data-bind": "info.owner",
+							"meta": {
+								"name": "ops"
+							}
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind drops prototype-shaped keys from a bound object",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Panel\",{\"data-bind\":\"info\"}]]",
+		"bindings": {
+			"info": {
+				"ok": 1,
+				"constructor": 2,
+				"nested": {
+					"prototype": 3,
+					"keep": 4
+				}
+			}
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Panel",
+					"props": {
+						"data-bind": "info"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Panel",
+						"props": {
+							"data-bind": "info",
+							"meta": {
+								"ok": 1,
+								"nested": {
+									"keep": 4
+								}
+							}
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind keeps a number value in a number-typed prop",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Gauge\",{\"data-bind\":\"ratio\"}],[\"Gauge\",{\"data-bind\":\"whole\"}],[\"Gauge\",{\"data-bind\":\"ratio * 2\"}],[\"Gauge\",{\"data-bind\":\"stats.mean\"}]]",
+		"bindings": {
+			"ratio": 0.62,
+			"whole": 7,
+			"stats": {
+				"mean": 3.5
+			}
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Gauge",
+					"props": {
+						"data-bind": "ratio"
+					},
+					"children": []
+				},
+				{
+					"name": "Gauge",
+					"props": {
+						"data-bind": "whole"
+					},
+					"children": []
+				},
+				{
+					"name": "Gauge",
+					"props": {
+						"data-bind": "ratio * 2"
+					},
+					"children": []
+				},
+				{
+					"name": "Gauge",
+					"props": {
+						"data-bind": "stats.mean"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Gauge",
+						"props": {
+							"data-bind": "ratio",
+							"ratio": 0.62
+						},
+						"children": []
+					},
+					{
+						"name": "Gauge",
+						"props": {
+							"data-bind": "whole",
+							"ratio": 7
+						},
+						"children": []
+					},
+					{
+						"name": "Gauge",
+						"props": {
+							"data-bind": "ratio * 2",
+							"ratio": 1.24
+						},
+						"children": []
+					},
+					{
+						"name": "Gauge",
+						"props": {
+							"data-bind": "stats.mean",
+							"ratio": 3.5
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind keeps a boolean value in a boolean-typed prop",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Flag\",{\"data-bind\":\"ready\"}],[\"Flag\",{\"data-bind\":\"count > 1\"}]]",
+		"bindings": {
+			"ready": true,
+			"count": 0
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Flag",
+					"props": {
+						"data-bind": "ready"
+					},
+					"children": []
+				},
+				{
+					"name": "Flag",
+					"props": {
+						"data-bind": "count > 1"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Flag",
+						"props": {
+							"data-bind": "ready",
+							"on": true
+						},
+						"children": []
+					},
+					{
+						"name": "Flag",
+						"props": {
+							"data-bind": "count > 1",
+							"on": false
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind into an integer prop keeps an integer and renders a fraction",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Count\",{\"data-bind\":\"whole\"}],[\"Count\",{\"data-bind\":\"half\"}]]",
+		"bindings": {
+			"whole": 7,
+			"half": 3.5
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Count",
+					"props": {
+						"data-bind": "whole"
+					},
+					"children": []
+				},
+				{
+					"name": "Count",
+					"props": {
+						"data-bind": "half"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Count",
+						"props": {
+							"data-bind": "whole",
+							"n": 7
+						},
+						"children": []
+					},
+					{
+						"name": "Count",
+						"props": {
+							"data-bind": "half",
+							"n": "3.5"
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind writes a mismatched value into a typed prop as its rendered string",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Gauge\",{\"data-bind\":\"word\"}],[\"Board\",{\"data-bind\":\"info\"}],[\"Flag\",{\"data-bind\":\"word\"}],[\"Gauge\",{\"data-bind\":\"nothing\"}]]",
+		"bindings": {
+			"word": "abc",
+			"info": {
+				"a": 1
+			},
+			"nothing": null
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Gauge",
+					"props": {
+						"data-bind": "word"
+					},
+					"children": []
+				},
+				{
+					"name": "Board",
+					"props": {
+						"data-bind": "info"
+					},
+					"children": []
+				},
+				{
+					"name": "Flag",
+					"props": {
+						"data-bind": "word"
+					},
+					"children": []
+				},
+				{
+					"name": "Gauge",
+					"props": {
+						"data-bind": "nothing"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Gauge",
+						"props": {
+							"data-bind": "word",
+							"ratio": "abc"
+						},
+						"children": []
+					},
+					{
+						"name": "Board",
+						"props": {
+							"data-bind": "info",
+							"cards": "[object Object]"
+						},
+						"children": []
+					},
+					{
+						"name": "Flag",
+						"props": {
+							"data-bind": "word",
+							"on": "abc"
+						},
+						"children": []
+					},
+					{
+						"name": "Gauge",
+						"props": {
+							"data-bind": "nothing",
+							"ratio": ""
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind keeps null in a prop whose type admits null",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Maybe\",{\"data-bind\":\"gone\"}],[\"Maybe\",{\"data-bind\":\"ratio\"}]]",
+		"bindings": {
+			"gone": null,
+			"ratio": 0.5
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Maybe",
+					"props": {
+						"data-bind": "gone"
+					},
+					"children": []
+				},
+				{
+					"name": "Maybe",
+					"props": {
+						"data-bind": "ratio"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Maybe",
+						"props": {
+							"data-bind": "gone",
+							"v": null
+						},
+						"children": []
+					},
+					{
+						"name": "Maybe",
+						"props": {
+							"data-bind": "ratio",
+							"v": 0.5
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind renders into a prop whose type admits string",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Label\",{\"data-bind\":\"whole\"}],[\"Either\",{\"data-bind\":\"half\"}],[\"Either\",{\"data-bind\":\"word\"}]]",
+		"bindings": {
+			"whole": 7,
+			"half": 3.5,
+			"word": "abc"
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Label",
+					"props": {
+						"data-bind": "whole"
+					},
+					"children": []
+				},
+				{
+					"name": "Either",
+					"props": {
+						"data-bind": "half"
+					},
+					"children": []
+				},
+				{
+					"name": "Either",
+					"props": {
+						"data-bind": "word"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Label",
+						"props": {
+							"data-bind": "whole",
+							"text": "7"
+						},
+						"children": []
+					},
+					{
+						"name": "Either",
+						"props": {
+							"data-bind": "half",
+							"v": "3.5"
+						},
+						"children": []
+					},
+					{
+						"name": "Either",
+						"props": {
+							"data-bind": "word",
+							"v": "abc"
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind renders into an untyped prop and through a non-text sink",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Loose\",{\"data-bind\":\"tags\"}],[\"Loose\",{\"data-bind\":\"half\"}],[\"Link\",{\"data-bind\":\"url\"}]]",
+		"bindings": {
+			"tags": [
+				"a",
+				"b"
+			],
+			"half": 3.5,
+			"url": "/docs"
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Loose",
+					"props": {
+						"data-bind": "tags"
+					},
+					"children": []
+				},
+				{
+					"name": "Loose",
+					"props": {
+						"data-bind": "half"
+					},
+					"children": []
+				},
+				{
+					"name": "Link",
+					"props": {
+						"data-bind": "url"
+					},
+					"children": []
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Loose",
+						"props": {
+							"data-bind": "tags",
+							"v": "a,b"
+						},
+						"children": []
+					},
+					{
+						"name": "Loose",
+						"props": {
+							"data-bind": "half",
+							"v": "3.5"
+						},
+						"children": []
+					},
+					{
+						"name": "Link",
+						"props": {
+							"data-bind": "url",
+							"href": "/docs"
+						},
+						"children": []
+					}
+				],
+				"diagnostics": []
+			}
+		}
+	},
+	{
+		"description": "data-bind keeps typed values per repeat copy",
+		"format": "application/x-board+json",
+		"formats": {
+			"application/x-board+json": {
+				"syntax": "j5ml",
+				"vocabularies": [
+					"app.board"
+				]
+			}
+		},
+		"vocabularies": {
+			"app.board": {
+				"nodes": {
+					"Board": {
+						"props": {
+							"cards": {
+								"type": "array"
+							}
+						},
+						"children": "none",
+						"bindTo": "cards"
+					},
+					"Panel": {
+						"props": {
+							"meta": {
+								"type": "object"
+							}
+						},
+						"children": "none",
+						"bindTo": "meta"
+					},
+					"Gauge": {
+						"props": {
+							"ratio": {
+								"type": "number"
+							}
+						},
+						"children": "none",
+						"bindTo": "ratio"
+					},
+					"Count": {
+						"props": {
+							"n": {
+								"type": "integer"
+							}
+						},
+						"children": "none",
+						"bindTo": "n"
+					},
+					"Flag": {
+						"props": {
+							"on": {
+								"type": "boolean"
+							}
+						},
+						"children": "none",
+						"bindTo": "on"
+					},
+					"Maybe": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"null"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Label": {
+						"props": {
+							"text": {
+								"type": "string"
+							}
+						},
+						"children": "none",
+						"bindTo": "text"
+					},
+					"Either": {
+						"props": {
+							"v": {
+								"type": [
+									"number",
+									"string"
+								]
+							}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Loose": {
+						"props": {
+							"v": {}
+						},
+						"children": "none",
+						"bindTo": "v"
+					},
+					"Link": {
+						"props": {
+							"href": {
+								"type": "string",
+								"sink": "uri"
+							}
+						},
+						"children": "none",
+						"bindTo": "href"
+					},
+					"Row": {
+						"props": {},
+						"children": "any"
+					}
+				}
+			}
+		},
+		"source": "[[\"Row\",[\"Gauge\",{\"data-each\":\"job in jobs\",\"data-bind\":\"job.ratio\"}]]]",
+		"bindings": {
+			"jobs": [
+				{
+					"ratio": 0.25
+				},
+				{
+					"ratio": 1
+				}
+			]
+		},
+		"expected": {
+			"contentType": "tree",
+			"html": "",
+			"tree": [
+				{
+					"name": "Row",
+					"props": {},
+					"children": [
+						{
+							"name": "Gauge",
+							"props": {
+								"data-each": "job in jobs",
+								"data-bind": "job.ratio"
+							},
+							"children": []
+						}
+					]
+				}
+			],
+			"diagnostics": [],
+			"strippedElements": [],
+			"strippedAttributes": [],
+			"bound": {
+				"tree": [
+					{
+						"name": "Row",
+						"props": {},
+						"children": [
+							{
+								"name": "Gauge",
+								"props": {
+									"data-bind": "job.ratio",
+									"ratio": 0.25
+								},
+								"children": []
+							},
+							{
+								"name": "Gauge",
+								"props": {
+									"data-bind": "job.ratio",
+									"ratio": 1
+								},
+								"children": []
+							}
+						]
+					}
+				],
+				"diagnostics": []
+			}
+		}
 	}
 ]

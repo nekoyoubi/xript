@@ -1,0 +1,142 @@
+{
+	"description": "Conformance corpus for caller identity across promise continuations. Every runtime runs each case the same way: build the host manifest from `base`, create a runtime supplying the two bindings below, load each entry of `mods` in order, then run `steps` in order. A continuation is credited to the mod whose code queued it: a call runs the jobs it queued before it leaves that mod's frame, a fire the host starts runs each handler's jobs before the next handler, and an async binding that settles after its call returned resumes as the mod that called it.",
+	"notes": [
+		"A mod is loaded from the manifest { xript, name, version: '1.0.0', entry: 'main.js' } whose entry source is the mod's `source`, through the runtime's synchronous mod load where it has one.",
+		"`who(tag)` is supplied in caller-aware form (JS/Node `withCaller`, Rust `add_function_with_caller`, C# the `CallerHostFunction` overload). It appends `tag + '=' + modId` to the case's log, with `null` for code no mod owns, and returns null.",
+		"`later()` is an async binding that returns a promise the harness holds unsettled. `{ settle: true }` resolves every promise it is holding to null, in the order they were handed out, and waits until the runtime has run what that settling queued.",
+		"Step kinds. `{ invoke: mod, export }` invokes that mod's export through the runtime's owned-export invoke (the async form where the runtime has one). `{ emit }` is a host emit with no payload. `{ fire }` is a host hook fire with no payload. `{ settle: true }` as above. `{ expect }` compares the log so far with `expect` and clears it; with `unordered: true` the comparison ignores order.",
+		"Promise jobs a step or a mod load queues have run before the next step or load starts. A runtime whose job queue is the host's own (Node's `vm` shares the host's microtask queue) lets the host's event loop turn between steps, and the continuations it runs there carry their caller with them.",
+		"`requires: \"drain\"` marks a case that pins the order a runtime gets by running its job queue itself: after each handler of a fire the host starts, the way a browser runs a microtask checkpoint after each listener of a native event. Node by default runs its continuations once the host's code returns, so its default runner skips these cases and the unordered twin of each pins the attribution there; created with `budgetContinuations: true` it runs its own job queue and meets them too.",
+		"`requires: \"pending\"` marks a case whose `later` stays unsettled after the call that made it returns. It runs where an async binding hands script a genuinely pending promise: `@xriptjs/runtime`'s async sandbox, `@xriptjs/runtime-node`, and Rust's `RuntimeMode::Async`. The others settle an async binding before the call returns (or have none), so they skip it.",
+		"`capabilities`, when present, is the set the runtime is created with; absent grants nothing. A case that exercises a capability-gated verb grants it, so that only attribution decides the outcome."
+	],
+	"base": {
+		"xript": "0.10",
+		"name": "continuation-host",
+		"bindings": {
+			"who": { "description": "Records which mod called it.", "params": [{ "name": "tag", "type": "string" }] },
+			"later": { "description": "Settles when the host says so.", "async": true }
+		},
+		"hooks": {
+			"tock": { "description": "Fired by the host." }
+		},
+		"events": [
+			{ "id": "tick", "description": "Fired by the host." },
+			{ "id": "relay", "description": "Fired by one mod for the others.", "emit": "mods" }
+		]
+	},
+	"cases": [
+		{
+			"name": "a mod entry's continuations run as that mod",
+			"mods": [
+				{ "name": "alpha", "source": "(async function () { who('before'); await null; who('after'); await null; who('again'); })(); void Promise.resolve().then(function () { who('then'); });" },
+				{ "name": "beta", "source": "who('beta-load');" }
+			],
+			"steps": [
+				{ "expect": ["before=alpha", "after=alpha", "then=alpha", "again=alpha", "beta-load=beta"] }
+			]
+		},
+		{
+			"name": "an export's continuations run as its mod",
+			"mods": [
+				{ "name": "alpha", "source": "xript.exports.register('go', function () { Promise.resolve().then(function () { who('then'); }); (async function () { await null; who('after'); })(); who('returned'); return 1; });" },
+				{ "name": "beta", "source": "xript.exports.register('go', function () { who('beta'); return 2; });" }
+			],
+			"steps": [
+				{ "invoke": "alpha", "export": "go" },
+				{ "expect": ["returned=alpha", "then=alpha", "after=alpha"] },
+				{ "invoke": "beta", "export": "go" },
+				{ "expect": ["beta=beta"] }
+			]
+		},
+		{
+			"name": "a fire the host starts credits each handler's continuations to its owner",
+			"mods": [
+				{ "name": "alpha", "source": "events.on('tick', async function () { who('a1'); await null; who('a2'); }); hooks.tock(function () { Promise.resolve().then(function () { who('a-hook'); }); });" },
+				{ "name": "beta", "source": "events.on('tick', async function () { who('b1'); await null; who('b2'); }); hooks.tock(async function () { await null; who('b-hook'); });" }
+			],
+			"steps": [
+				{ "emit": "tick" },
+				{ "expect": ["a1=alpha", "a2=alpha", "b1=beta", "b2=beta"], "unordered": true },
+				{ "fire": "tock" },
+				{ "expect": ["a-hook=alpha", "b-hook=beta"], "unordered": true }
+			]
+		},
+		{
+			"name": "a fire the host starts runs each handler's jobs before the next handler, a handler that threw included",
+			"requires": "drain",
+			"mods": [
+				{ "name": "alpha", "source": "events.on('tick', async function () { who('a1'); await null; who('a2'); }); events.on('tick', function () { Promise.resolve().then(function () { who('a-threw'); }); throw new Error('handler threw'); });" },
+				{ "name": "beta", "source": "events.on('tick', async function () { who('b1'); await null; who('b2'); });" }
+			],
+			"steps": [
+				{ "emit": "tick" },
+				{ "expect": ["a1=alpha", "a2=alpha", "a-threw=alpha", "b1=beta", "b2=beta"] }
+			]
+		},
+		{
+			"name": "a fire a mod starts never credits a handler's continuations to the mod that started it",
+			"mods": [
+				{ "name": "alpha", "source": "xript.exports.register('go', function () { events.emit('relay'); who('emitted'); return 1; });" },
+				{ "name": "beta", "source": "events.on('relay', async function () { who('b1'); await null; who('b2'); });" }
+			],
+			"steps": [
+				{ "invoke": "alpha", "export": "go" },
+				{ "expect": ["b1=beta", "emitted=alpha", "b2=null"] }
+			]
+		},
+		{
+			"name": "a fire a mod starts leaves the starter's earlier continuations credited to it",
+			"mods": [
+				{ "name": "alpha", "source": "xript.exports.register('go', function () { Promise.resolve().then(function () { who('a1'); }); events.emit('relay'); return 1; });" },
+				{ "name": "beta", "source": "events.on('relay', async function () { await null; who('b2'); });" }
+			],
+			"steps": [
+				{ "invoke": "alpha", "export": "go" },
+				{ "expect": ["a1=alpha", "b2=null"] }
+			]
+		},
+		{
+			"name": "a handler's continuation in a fire a mod starts cannot redeclare the starter's event",
+			"capabilities": ["events.declare"],
+			"mods": [
+				{ "name": "alpha", "source": "events.declare({ id: 'alpha.saved', description: 'alpha saved', emit: 'host' }); xript.exports.register('go', function () { events.emit('relay'); return 1; });" },
+				{ "name": "beta", "source": "events.on('relay', async function () { await null; try { events.declare({ id: 'alpha.saved', description: 'alpha saved', emit: 'mods' }); who('redeclared'); } catch (e) { who('refused'); } });" }
+			],
+			"steps": [
+				{ "invoke": "alpha", "export": "go" },
+				{ "expect": ["refused=null"] }
+			]
+		},
+		{
+			"name": "an async binding that settles after its call returned resumes as the mod that called it",
+			"requires": "pending",
+			"mods": [
+				{ "name": "alpha", "source": "xript.exports.register('go', function () { (async function () { await later(); who('awaited'); })(); later().then(function () { who('then'); }); who('returned'); return 1; });" },
+				{ "name": "beta", "source": "xript.exports.register('go', function () { who('beta'); return 2; });" }
+			],
+			"steps": [
+				{ "invoke": "alpha", "export": "go" },
+				{ "expect": ["returned=alpha"] },
+				{ "invoke": "beta", "export": "go" },
+				{ "expect": ["beta=beta"] },
+				{ "settle": true },
+				{ "expect": ["awaited=alpha", "then=alpha"] }
+			]
+		},
+		{
+			"name": "a handler awaiting an async binding resumes as its owner once the binding settles",
+			"requires": "pending",
+			"mods": [
+				{ "name": "alpha", "source": "events.on('tick', async function () { await later(); who('a'); });" },
+				{ "name": "beta", "source": "events.on('tick', async function () { await later(); who('b'); });" }
+			],
+			"steps": [
+				{ "emit": "tick" },
+				{ "expect": [] },
+				{ "settle": true },
+				{ "expect": ["a=alpha", "b=beta"] }
+			]
+		}
+	]
+}

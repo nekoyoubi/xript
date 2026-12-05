@@ -66,6 +66,24 @@ describe("hook and event handler budgets (node)", () => {
 		runtime.dispose();
 	});
 
+	it("stops every fire and emit whose result read outruns the budget with the execution-limit error", async () => {
+		const runtime = createRuntime(manifest, { hostBindings: {}, budgetHandlers: true });
+		const hostile = "{ toJSON: function () { for (;;) {} } }";
+		runtime.execute(
+			`hooks.tick(function () { return 'fine'; }); hooks.tick(function () { return ${hostile}; }); ` +
+				`hooks.save(async function () { await null; return ${hostile}; }); ` +
+				`events.on('ping', function () { return 'fine'; }); events.on('ping', function () { return ${hostile}; });`,
+		);
+		const limited = (e) => e.name === "ExecutionLimitError";
+		assert.throws(() => runtime.fireHook("tick"), limited);
+		assert.throws(() => runtime.emit("ping"), limited);
+		await assert.rejects(runtime.fireHookAsync("tick"), limited);
+		await assert.rejects(runtime.fireHookAsync("save"), limited);
+		await assert.rejects(runtime.emitAsync("ping"), limited);
+		assert.equal(runtime.execute("'still usable'").value, "still usable");
+		runtime.dispose();
+	});
+
 	it("gives every fire a fresh budget and honours a hook's own limits", () => {
 		const runtime = createRuntime(manifest, { hostBindings: {}, budgetHandlers: true });
 		runtime.execute(`events.on('ping', function () { ${spin(25)} return 'ok'; }); hooks.save(function () { ${spin(120)} return 'saved'; });`);

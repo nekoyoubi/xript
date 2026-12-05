@@ -21,7 +21,7 @@ The embedder may pass **hard limits** that clamp the manifest's: the effective v
 
 ## `execute` and `executeAsync`
 
-`execute` runs a script synchronously, and its result is the script's completion value. `executeAsync` (`execute_async` and `execute_within_async` in Rust) runs its source as the body of an async function: `return` gives the result, `await` works at the top level, and a body that returns nothing yields `undefined`. A script that awaits an async binding belongs in `executeAsync`.
+`execute` runs a script synchronously, and its result is the script's completion value. Host code runs as a sloppy-mode script in every runtime, as a classic mod entry does (see [mod-manifest.md](./mod-manifest.md) and `spec/script-mode-tests.json`). `executeAsync` (`execute_async` and `execute_within_async` in Rust) runs its source as the body of an async function: `return` gives the result, `await` works at the top level, and a body that returns nothing yields `undefined`. A script that awaits an async binding belongs in `executeAsync`.
 
 A synchronous `execute` whose script ends in a promise has nothing settled to hand over, and the runtimes treat it differently:
 
@@ -32,7 +32,7 @@ A synchronous `execute` whose script ends in a promise has nothing settled to ha
 | Rust (`xript-runtime`) | awaited: the call drives the promise to completion, the way `RuntimeMode::Sync` drives an async host binding with `pollster::block_on`, and returns what it settles to |
 | C# (`Xript.Runtime`) | settled in line: Jint drains its job queue before `Execute` (and `InvokeExport`) returns, so a fulfilled promise crosses as its value, a rejected one fails the call with the rejection, and one still pending fails with an error saying C# runs scripts synchronously and cannot await |
 
-Invoking a mod's export follows the same rules. The async invocation awaits a promise the export returns, and the async bindings an export reaches hand it real promises, in every runtime that has one. The universal runtime's synchronous invocation (`invokeExport`, `invokeModExport`, `invokeCommand`) refuses an export that ends in a promise, pointing at the async invocation, and refuses an async binding the export reaches, as `execute` does; firing a hook whose fill is an export is unaffected, and a promise a hook handler returns still reaches the host as `{}`.
+Invoking a mod's export follows the same rules. The async invocation awaits a promise the export returns, and the async bindings an export reaches hand it real promises, in every runtime that has one. The universal runtime's synchronous invocation (`invokeExport`, `invokeModExport`, `invokeCommand`) refuses an export that ends in a promise, pointing at the async invocation, and refuses an async binding the export reaches, as `execute` does; firing a hook whose fill is an export is unaffected, and a promise a hook handler or `events` subscriber returns follows the rule in [hooks.md](./hooks.md#async-hooks).
 
 The refusal is a JavaScript-runtime rule only. The universal runtime also refuses an async binding called during `execute`: the call throws a `BindingError` naming the binding in the script, the host binding is not called, and the runtime stays usable for the next call (see [bindings.md](./bindings.md#async-bindings)). `spec/async-tests.json` pins both, the async function body, and export invocation in both forms.
 
@@ -57,11 +57,20 @@ Every engine stops a script only at points where it is running script code:
 | Runtime | Mechanism | Reaches |
 | --- | --- | --- |
 | JS/WASM (`@xriptjs/runtime`) | QuickJS interrupt handler, polled while bytecode runs | running bytecode |
-| Node.js (`@xriptjs/runtime-node`) | the `vm` module's `timeout` | the synchronous part of a run; time spent awaiting a host promise is not counted |
+| Node.js (`@xriptjs/runtime-node`) | the `vm` module's `timeout` | the synchronous part of a run, and with `budgetContinuations` every promise continuation too (see below); time spent awaiting a host promise is not counted |
 | Rust (`xript-runtime`) | QuickJS interrupt handler (rquickjs) | running bytecode; in async mode, also a call parked on an async host binding (see below) |
 | C# (`Xript.Runtime`) | Jint constraints (timeout, memory, recursion, cancellation) | running script statements |
 
 A timeout surfaces as the runtime's execution-limit error naming `timeout_ms`. Host-driven **cancellation** (a cancellation token on the runtime options, and in Rust a per-call token on each handle call) reuses the same mechanism and surfaces as a distinct cancellation error, never as a timeout. Cancellation is sticky and idempotent: a fresh call on a cancelled runtime token fails immediately.
+
+### Continuations
+
+Code that resumes after an `await`, and a `.then` callback, is script, and a continuation that never stops ends with the execution-limit error, as the same loop does run synchronously. The JS/WASM, Rust, and C# runtimes run their own job queues inside a budget, so this always holds there. `spec/escape-tests.json` pins it under `continuations`.
+
+Node is the exception, and both of its choices are engine limits rather than xript's:
+
+- **By default** a `vm` context shares the host's microtask queue, and no `vm` timeout reaches a job on it. A continuation that never stops blocks the host's thread forever.
+- **With `budgetContinuations: true`** the context gets a job queue of its own (`vm`'s `microtaskMode: "afterEvaluate"`), run inside the timeout at the end of every call and, under a fresh budget, whenever an async binding settles or the host reacts to a sandbox promise. Every runaway continuation then ends with `ExecutionLimitError`, and a fire the host starts runs each handler's jobs before the next handler, as the other runtimes do. It needs `AsyncLocalStorage` to run on `AsyncContextFrame` (the default from Node 24, opt-in on Node 22 with `--experimental-async-context-frame`); without it the runtime's own caller context rides on `async_hooks`, so creating a runtime with the option is refused with an error rather than left to abort later. The cost: when the timeout stops a continuation while `async_hooks` are active in the process (an APM agent, the `node:test` runner), Node cannot repair its async hook stack and aborts the whole process. A rejected promise a call returns is also reported to the process as unhandled before the host can attach to it (the runtime's rejection sink still contains it), and handled a moment later.
 
 ## What cannot be interrupted: host bindings
 
@@ -74,6 +83,23 @@ A host binding is host code. While a call is inside one:
 This is a property of every engine, not a gap in one. `limits` is therefore declarable on a slot and on a hook, never on a binding: a binding's budget is the host's to bound, by timing out its own I/O or by routing long work elsewhere.
 
 On a synchronous runtime this includes **async** host bindings in the engines that settle them in line: Rust's default `RuntimeMode::Sync` drives the host future to completion on the interpreter thread, and C# host functions are synchronous. See the per-runtime table in [bindings.md](./bindings.md#async-bindings).
+
+## Host time
+
+`timeout_ms` is wall-clock by default, so time a call spends in host code spends its budget as well: the time inside a synchronous binding, and the time an async call spends parked waiting on an async binding's promise. A host whose bindings do slow work of their own can leave that time out with one option:
+
+| Runtime | Option |
+| --- | --- |
+| JS/WASM (`@xriptjs/runtime`) | `countHostTime: false` |
+| Node.js (`@xriptjs/runtime-node`) | `countHostTime` (accepted, changes nothing; see below) |
+| Rust (`xript-runtime`) | `RuntimeOptions { host_time: HostTime::Excluded, .. }` |
+| C# (`Xript.Runtime`) | `RuntimeOptions.CountHostTime = false` |
+
+With it off, a call is not charged for the time inside a synchronous host binding, less the script the binding calls back into (a callback it calls, a call that re-enters the runtime), nor for the time an async call spends parked on its async bindings, from a binding starting until it settles, less any time the call's own code runs meanwhile. Every budget in force moves its deadline back by that much, the same way a debugger's paused time moves it, so only the script's own running time spends the budget. A binding that works for six seconds inside a five-second budget leaves the script after it, and the callbacks it calls, the whole budget. A script that never stops is still stopped: a runaway loop, a runaway callback inside a binding, and a script spinning while its async binding is outstanding all run out of budget as before. The default counts everything, as every earlier release did.
+
+Parked time applies where an async binding hands script a genuinely pending promise: an async invocation (`invokeExportAsync`, `invokeModExportAsync`) on the JS/WASM async sandbox, and every yielding call on a Rust `RuntimeMode::Async` runtime, a `RetainedCallback::call_async` included. In C#, which settles everything in line, the option covers binding time alone. With it off, C# rests the budget on its inline deadline check alone, without Jint's timeout interval or a real-time cancellation timer, since neither can leave host time out.
+
+Node cannot leave out synchronous host time: the `vm` timeout is a watchdog that cannot be paused or moved, and it stops host code running inside the script along with the script. Node never counts time parked on a host promise, with the option on or off. `spec/host-time-tests.json` pins all of it.
 
 ## Waiting is not stopping
 
@@ -88,11 +114,19 @@ A Rust `XriptPool` tells a slow call from a wedged one with two signals, both re
 
 A worker meeting both is marked unhealthy, leaves routing, and has its queued calls answered with `WorkerWedged` by the pool itself, naming the binding the thread is inside. Retiring it abandons the thread rather than killing it, and the shutdown report says so.
 
+## Compiled scripts (Rust)
+
+`xript-runtime` can compile a host's script to QuickJS bytecode ahead of time (`compile`, `compile_async`) and run it later (`execute_compiled`, `execute_compiled_async`) in place of `execute` and `execute_async`, skipping the parse. It is an engine-specific capability: no other runtime has it, and nothing a manifest or mod declares depends on it.
+
+Compiled code is held to everything in this document exactly as source is: limits, cancellation, the call budget, and the sandbox's locked function constructors and sealed globals are properties of the runtime, not of the code.
+
+QuickJS bytecode is not validated when it is read, so it is trusted input. The compiled form is an envelope naming the build that wrote it and carrying a checksum of its payload, and a runtime refuses any envelope from another build, any payload whose checksum fails, and any script compiled for the other execute call, before the engine reads it. That protects a host's own cache from going stale or being damaged; it does not make bytecode from anyone else safe, and a host must never run bytecode it did not compile itself. Mod loading reads source only.
+
 ## Async mode (Rust)
 
 `RuntimeMode::Async` changes what a call awaiting an async host binding is. Its host future runs on the runtime's own executor and the script holds a pending promise, so the call is **parked**, not blocked: it holds neither the interpreter nor the thread, and other calls on the same runtime run meanwhile. Because nothing is stuck in host code:
 
-- `timeout_ms` bounds the whole call, time spent awaiting included;
+- `timeout_ms` bounds the whole call, time spent awaiting included, unless the runtime leaves [host time](#host-time) out;
 - the runtime's cancellation token, a handle's per-call token, and dropping an in-flight call all reach a parked call, observed within a few milliseconds;
 - a pool does not count a parked call as wedged. A yielding worker is wedged only when its thread is inside a **sync** binding, which still runs in line and still cannot be interrupted.
 

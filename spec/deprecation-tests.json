@@ -3,8 +3,10 @@
 	"notes": [
 		"A notice is exactly `{ code, message, replacement }`. JS and Node pass the host's `onDeprecation` option a plain object; Rust passes `on_deprecation` a `Deprecation`; C# passes `OnDeprecation` a `Deprecation` record. The harness compares those three fields.",
 		"A code is raised at most once per runtime, whether or not a handler is set. `runtimes`, when present, constructs that many runtimes from the same host in turn; each one must raise `expect` on its own.",
-		"`binding-shadows-builtin` fires at construction when a top-level host binding is replaced by the runtime's own global of the same name. It names every replaced binding in one notice, in the fixed order events, hooks, xript. A binding named `console` wins over the runtime's console, so it raises nothing. Whether `events` and `xript` are replaced differs by runtime in some host shapes (see `spec/bindings.md`, Built-in Globals), so the cases here use only shapes where every runtime replaces the binding: `events` with events declared, and `hooks` supplied as a function.",
-		"`unbudgeted-handler` is raised only by runtimes that run hook and event handlers without a budget by default (JS and Node); each pins it in its own tests. See `spec/deprecations.md`."
+		"`binding-shadows-builtin` fires at construction when a top-level host binding is replaced by the runtime's own global of the same name. It names every replaced binding in one notice, in the fixed order events, hooks, xript. A binding named `console` wins over the runtime's console, so it raises nothing. Whether `xript` is replaced differs by runtime in some host shapes (see `spec/bindings.md`, Built-in Globals), so the cases here use only shapes where every runtime replaces the binding: `events`, and `hooks` supplied as a function. `spec/host-events-tests.json` pins `events` without a catalogue.",
+		"`unbudgeted-handler` is raised only by runtimes that run hook and event handlers without a budget by default (JS and Node); each pins it in its own tests. See `spec/deprecations.md`.",
+		"`mods`, when present, is loaded into each runtime in order after construction, each with its `sources` as the host-supplied entry and fragment sources; every load must succeed. `exportRefs`, when present, sets the runtime's export reference policy; absent leaves it unset. The notices compared are everything raised from construction through the last load.",
+		"`unchecked-export-ref` fires while the export reference policy is unset, the first time a loaded mod's fill names an export its entry never registered. The message names that mod and export. A runtime whose mods all resolve never raises it, and a runtime with the policy set never raises it."
 	],
 	"cases": [
 		{
@@ -99,6 +101,70 @@
 				"events": [{ "id": "tick", "description": "Fired once per frame." }]
 			},
 			"provided": ["save", "game.events"],
+			"expect": []
+		},
+		{
+			"name": "mods whose fills all name registered exports raise nothing",
+			"manifest": {
+				"xript": "0.10",
+				"name": "export-probe",
+				"slots": [{ "id": "tick", "accepts": ["application/x-xript-hook"], "multiple": true }]
+			},
+			"provided": [],
+			"mods": [
+				{
+					"manifest": { "xript": "0.10", "name": "clean", "version": "1.0.0", "entry": "main.js", "fills": { "tick": [{ "handler": "onTick" }] } },
+					"sources": { "main.js": "xript.exports.register('onTick', function () {});" }
+				}
+			],
+			"expect": []
+		},
+		{
+			"name": "a fill naming an unregistered export raises unchecked-export-ref once, naming the first mod and export",
+			"manifest": {
+				"xript": "0.10",
+				"name": "export-probe",
+				"slots": [{ "id": "tick", "accepts": ["application/x-xript-hook"], "multiple": true }]
+			},
+			"provided": [],
+			"runtimes": 2,
+			"mods": [
+				{
+					"manifest": { "xript": "0.10", "name": "clean", "version": "1.0.0", "entry": "main.js", "fills": { "tick": [{ "handler": "onTick" }] } },
+					"sources": { "main.js": "xript.exports.register('onTick', function () {});" }
+				},
+				{
+					"manifest": { "xript": "0.10", "name": "typo", "version": "1.0.0", "entry": "main.js", "fills": { "tick": [{ "handler": "onTickk" }, { "handler": "onTock" }] } },
+					"sources": { "main.js": "xript.exports.register('onTick', function () {});" }
+				},
+				{
+					"manifest": { "xript": "0.10", "name": "other", "version": "1.0.0", "fills": { "tick": [{ "handler": "onGone" }] } },
+					"sources": {}
+				}
+			],
+			"expect": [
+				{
+					"code": "unchecked-export-ref",
+					"message": "mod \"typo\" names export \"onTickk\", which its entry never registered, so every call to it fails",
+					"replacement": "Set the export reference policy (exportRefs, export_refs, ExportRefs): throw refuses such a mod at load, report records each missing export on its diagnostics."
+				}
+			]
+		},
+		{
+			"name": "a runtime with the export reference policy set raises nothing for a dangling reference",
+			"manifest": {
+				"xript": "0.10",
+				"name": "export-probe",
+				"slots": [{ "id": "tick", "accepts": ["application/x-xript-hook"], "multiple": true }]
+			},
+			"provided": [],
+			"exportRefs": "report",
+			"mods": [
+				{
+					"manifest": { "xript": "0.10", "name": "typo", "version": "1.0.0", "fills": { "tick": [{ "handler": "onGone" }] } },
+					"sources": {}
+				}
+			],
 			"expect": []
 		}
 	]

@@ -107,20 +107,13 @@ CommonJS is not a supported module format in any mode. Runtimes and the validato
 
 ### Canonical detector
 
-The detector is conservative — it favors over-rejection over a silently-broken mod. It flags an entry source when any of the following appear at any position:
+The detector is conservative — it favors over-rejection over a silently-broken mod — and every runtime and the validator apply exactly the same rules. It first blanks the contents of string literals (`'` and `"`, honoring backslash escapes), the text of template literals, regular-expression literals, and comments (`//` and `/* */`), keeping line breaks, so a word inside quoted text, a pattern, or a comment never counts. A template's `${...}` substitutions are code and are scanned as code, nested templates included; a `}` inside a string in a substitution does not end it. A `/` starts a regular-expression literal at the start of the source, after any punctuation other than `)` and `]`, and after the keywords `return`, `typeof`, `instanceof`, `in`, `of`, `new`, `delete`, `void`, `throw`, `case`, `do`, `else`, `yield`, and `await`; after an identifier, a number, `)`, or `]` it divides. The literal runs to the next `/` outside a character class on the same line, then its flags; a `/` that closes nothing on its line is left as code. It then flags the entry source when any of the following appear:
 
-- `require(` — the CommonJS require call form.
-- `module.exports` — the CommonJS module-exports assignment or reference.
-- `exports.<ident> =` or `exports[` — a top-level CommonJS named-export assignment.
+- `require(` — the CommonJS require call form: `require` not preceded by an identifier character, followed by optional spaces or tabs and `(`. A member call (`quest.require(`, `quest?.require(`, `quest. require(`, or the dot on an earlier line) is the mod's own method, not CommonJS, and is not flagged.
+- `module.exports` — the CommonJS module-exports assignment or reference, anywhere.
+- An assignment to `exports.<ident>` or `exports[...]` — `exports` not preceded by `.` or an identifier character, immediately followed by `.<ident>` or a bracketed key, then optional whitespace and a single `=` (not `==`). Reading `exports.x` is not flagged.
 
-The reference match is the union of these case-sensitive patterns:
-
-- `/\brequire\s*\(/`
-- `/\bmodule\s*\.\s*exports\b/`
-- `/\bexports\s*\.\s*[A-Za-z_$][\w$]*\s*=/`
-- `/\bexports\s*\[/`
-
-False positives inside string literals or comments are accepted: a mod flagged as CJS that was actually fine is a one-line author fix, whereas a CJS mod that loads silently broken is the exact bug this guard kills. Runtimes MUST NOT build a full tokenizer to avoid over-rejection.
+The detector is a scan, not a full tokenizer, so its reading of a `/` can differ from the engine's in contrived code; it errs toward reading code. A mod flagged as CJS that was actually fine is a one-line author fix, whereas a CJS mod that loads silently broken is the exact bug this guard kills. The cases in `spec/mod-load-tests.json` pin both directions, including a quote inside a regular-expression literal and a `require(` inside a template substitution.
 
 The check runs **before** module/script evaluation, in **both** script and module mode (a script-mode entry compiled to CJS is equally broken).
 

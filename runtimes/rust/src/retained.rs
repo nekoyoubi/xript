@@ -279,6 +279,8 @@ pub(crate) struct Attachment {
     pub(crate) frames: crate::sandbox::InterruptFrames,
     pub(crate) timeout_ms: u64,
     pub(crate) cancellation: Option<crate::sandbox::CancellationToken>,
+    /// The host time not charged to scripts, when the runtime leaves it out.
+    pub(crate) host_clock: Option<Arc<crate::host_time::HostClock>>,
 }
 
 static NEXT_REGISTRY: AtomicU64 = AtomicU64::new(1);
@@ -421,6 +423,27 @@ impl RetainedRegistry {
         ids.len()
     }
 
+    /// A point to release from with [`release_mod_since`](Self::release_mod_since).
+    pub(crate) fn mark(&self) -> u64 {
+        NEXT_RETAINED.load(Ordering::Relaxed)
+    }
+
+    /// Releases the callbacks `mod_name` supplied since `mark`, for a load the
+    /// runtime refused; returns how many.
+    pub(crate) fn release_mod_since(&self, mod_name: &str, mark: u64) -> usize {
+        let mut inner = self.lock();
+        let ids: Vec<u64> = inner
+            .entries
+            .iter()
+            .filter(|(id, e)| **id >= mark && e.function.is_some() && e.owner.as_deref() == Some(mod_name))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            release_entry(&mut inner, *id);
+        }
+        ids.len()
+    }
+
     /// The live function behind `id`, restored into `ctx`. Must run under the
     /// runtime lock, which `ctx` proves.
     pub(crate) fn restore<'js>(&self, ctx: &Ctx<'js>, id: u64) -> Option<Function<'js>> {
@@ -490,6 +513,7 @@ impl RetainedRegistry {
                 interrupted: interrupted.clone(),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 lane: None,
+                host: attached.host_clock.as_ref().map(|clock| clock.mark(None)),
             },
         );
         let _caller = self.caller.enter(owner);
@@ -497,7 +521,12 @@ impl RetainedRegistry {
             let Some(function) = self.restore(&ctx, handle.id) else {
                 return Err(CallbackError::Released { binding: binding.clone() });
             };
-            crate::callback::call_detached(&ctx, &function, &binding, args, &interrupted)
+            let outcome = crate::callback::call_detached(&ctx, &function, &binding, args, &interrupted);
+            crate::sandbox::drain_jobs(&ctx);
+            if outcome.is_ok() && interrupted.load(Ordering::Relaxed) {
+                return Err(CallbackError::Limit { binding: binding.clone() });
+            }
+            outcome
         })
     }
 
@@ -539,7 +568,7 @@ impl RetainedRegistry {
             };
         }
 
-        let frame = crate::sandbox::InterruptFrame {
+        let mut frame = crate::sandbox::InterruptFrame {
             deadline: Instant::now() + Duration::from_millis(attached.timeout_ms),
             token: attached.cancellation.clone(),
             call_token: None,
@@ -547,10 +576,12 @@ impl RetainedRegistry {
             interrupted: interrupted.clone(),
             cancelled: Arc::new(AtomicBool::new(false)),
             lane: None,
+            host: None,
         };
         let _caller = self.caller.enter(owner);
         match &attached.context {
             ContextHandle::Sync(_) => {
+                frame.host = attached.host_clock.as_ref().map(|clock| clock.mark(None));
                 let _frame = crate::sandbox::push_frame(&attached.frames, frame);
                 attached.context.with(|ctx| {
                     let Some(function) = self.restore(&ctx, handle.id) else {
@@ -560,8 +591,9 @@ impl RetainedRegistry {
                 })
             }
             ContextHandle::Async(context) => {
-                let watch = crate::yielding::Watch::new(&frame);
                 let lane = self.caller.fork();
+                frame.host = attached.host_clock.as_ref().map(|clock| clock.mark(Some(lane.id())));
+                let watch = crate::yielding::Watch::new(&frame);
                 let registry = self.clone();
                 let id = handle.id;
                 let args = args.to_vec();
@@ -587,6 +619,9 @@ impl RetainedRegistry {
                 }
                 .await;
                 watch.finish();
+                if let Some(clock) = attached.host_clock.as_ref() {
+                    clock.release(lane.id());
+                }
                 outcome
             }
         }
@@ -646,6 +681,7 @@ impl<F: std::future::Future> PerPoll<'_, F> {
         let _frame = crate::sandbox::push_frame(self.frames, self.frame.clone());
         let _lane = self.caller.activate(self.lane);
         let _held = crate::reentry::Holding::of(self.key);
+        let _running = self.frame.host.as_ref().and_then(crate::host_time::FrameHost::running);
         self.started = true;
         let polled = self.inner.as_mut().poll(cx);
         self.done = polled.is_ready();
@@ -775,6 +811,31 @@ pub(crate) fn host_value_to_js<'js>(ctx: &Ctx<'js>, value: &serde_json::Value) -
     })
 }
 
+/// [`host_value_to_js`] for `binding`'s answer. A call-scoped callback marker
+/// in it whose call has ended arrives as `undefined`, and says so once per
+/// binding (see [`crate::notice`]).
+pub(crate) fn answer_value_to_js<'js>(
+    ctx: &Ctx<'js>,
+    value: &serde_json::Value,
+    binding: &str,
+) -> Result<Value<'js>, HostValueError> {
+    let resolve = |token: &str| {
+        let found = match registry_of(ctx) {
+            Some(registry) => registry.resolve(ctx, token),
+            None => Ok(None),
+        };
+        if matches!(found, Ok(None)) && crate::callback::issued(token) {
+            crate::notice::undelivered_function(ctx, crate::notice::Site::Answer(binding));
+        }
+        found
+    };
+    crate::marshal::build(ctx, value, Some(&resolve)).map_err(|error| match error {
+        crate::marshal::BuildError::Engine(error) => HostValueError::Marshal(error.to_string()),
+        crate::marshal::BuildError::Refused(message) => HostValueError::Marshal(message),
+        crate::marshal::BuildError::Callback(error) => HostValueError::Callback(error),
+    })
+}
+
 /// [`host_value_to_js`] for a list of values, built as one sandbox array.
 pub(crate) fn host_list_to_js<'js>(
     ctx: &Ctx<'js>,
@@ -829,7 +890,8 @@ impl RetainPositions {
             positions.types = types_table(types);
         }
         if let Some(bindings) = manifest.bindings.as_ref() {
-            collect_bindings(bindings, "", &mut positions.bindings);
+            let fields_retain = positions.types.values().any(|fields| fields.values().any(|(_, retain)| *retain));
+            collect_bindings(bindings, "", fields_retain, &mut positions.bindings);
         }
         positions
     }
@@ -1015,22 +1077,33 @@ fn param_shapes(params: &[Parameter]) -> Vec<ParamShape> {
         .collect()
 }
 
-fn collect_bindings(bindings: &HashMap<String, Binding>, prefix: &str, out: &mut HashMap<String, Vec<ParamShape>>) {
-    for (name, binding) in bindings {
-        let qualified = if prefix.is_empty() {
+/// Records the parameter shapes of every function binding that can hold a
+/// retain position. Without a retain mark on one of its parameters, and
+/// without any type field marked retain, a binding has none.
+fn collect_bindings(
+    bindings: &HashMap<String, Binding>,
+    prefix: &str,
+    fields_retain: bool,
+    out: &mut HashMap<String, Vec<ParamShape>>,
+) {
+    let qualify = |name: &String| {
+        if prefix.is_empty() {
             name.clone()
         } else {
             format!("{prefix}.{name}")
-        };
+        }
+    };
+    for (name, binding) in bindings {
         match binding {
             Binding::Function(def) => {
                 if let Some(params) = def.params.as_deref()
                     && !params.is_empty()
+                    && (fields_retain || params.iter().any(|param| param.retain))
                 {
-                    out.insert(qualified, param_shapes(params));
+                    out.insert(qualify(name), param_shapes(params));
                 }
             }
-            Binding::Namespace(ns) => collect_bindings(&ns.members, &qualified, out),
+            Binding::Namespace(ns) => collect_bindings(&ns.members, &qualify(name), fields_retain, out),
             Binding::Accessor(_) => {}
         }
     }

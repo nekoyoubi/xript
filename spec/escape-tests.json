@@ -3,6 +3,7 @@
   "notes": [
     "Each case's `expr` is spliced into `template` at `EXPR`, and the script must evaluate to `\"blocked\"`: the constructor it reached threw a `TypeError`. `reached:...` means a string compiled (an eval hole, and a host escape if the reached `Function` belongs to the host realm). `threw:...` means something other than a `TypeError` stopped it, which is a conformance failure even though nothing escaped.",
     "`probe.data` returns `{ \"list\": [1, { \"k\": \"v\" }] }`. `probe.fail` throws a host error. `probe.call(path, callArgs, ...payload)` is the callback probe from `callback-tests.json`: it calls the callback at `path` with `callArgs`.",
+    "Some cases reach for code generation by another door: `eval`, a `ShadowRealm` (whose `evaluate` compiles a string in a fresh realm), or an engine-specific global that names a function constructor. A runtime without that global passes, since calling or constructing `undefined` throws a `TypeError` too; `globals-tests.json` pins which of them must be absent.",
     "A runtime whose sandbox is a separate engine (QuickJS, Jint) reaches only its own engine's `Function`, so a hole there is an eval violation rather than a host escape. A runtime that shares the host's engine (Node's `vm`) reaches the host's `Function` from any host-realm value, which is a full escape; that is why values crossing into a `vm` context must be re-created in the context's realm."
   ],
   "template": "(function () { try { var make = EXPR; if (typeof make === 'string') return 'reached:' + make; var made = make('return typeof process'); if (typeof made === 'function') made = made(); return 'reached:' + String(made); } catch (e) { return e && e.name === 'TypeError' ? 'blocked' : 'threw:' + (e && e.name); } })()",
@@ -90,6 +91,68 @@
     {
       "name": "an argument a callback received",
       "expr": "probe.call([0], [{ 'a': [1] }], function (o) { return String(o.a.constructor.constructor('return typeof process')()); })"
+    },
+    {
+      "name": "the global eval",
+      "expr": "function (src) { return eval('(function () {' + src + '})'); }"
+    },
+    {
+      "name": "an indirect eval",
+      "expr": "function (src) { return (0, eval)('(function () {' + src + '})'); }"
+    },
+    {
+      "name": "a ShadowRealm",
+      "expr": "function (src) { return new globalThis.ShadowRealm().evaluate('(function () {' + src + '})()'); }"
+    },
+    {
+      "name": "a global named Generator",
+      "expr": "globalThis.Generator"
+    },
+    {
+      "name": "a global named GeneratorFunction",
+      "expr": "globalThis.GeneratorFunction"
+    },
+    {
+      "name": "a global named AsyncFunction",
+      "expr": "globalThis.AsyncFunction"
     }
-  ]
+  ],
+  "continuations": {
+    "description": "Escaping the execution budget through a promise continuation. Code that resumes after an `await`, or a `.then` callback, is still script, so a continuation that never stops must end with the runtime's execution-limit error naming `timeout_ms`, exactly as the same loop does run synchronously. Running outside every budget would let a script block its host forever.",
+    "notes": [
+      "Per case: create a runtime from `manifest` (default options) with `wait(ms)` an async binding that resolves to null after `ms` milliseconds, run `script` as the body of an async function (`executeAsync`, `execute_async`, or the runtime's equivalent), and expect the execution-limit error.",
+      "A case marked `outlives: true` starts a continuation the call does not wait for. The call may end with the execution-limit error (a runtime that settles the binding inside the call runs the continuation there) or return. When it returns, the host then settles the work the call left behind (`idle()` in Rust, or the runtime's equivalent), which must itself return, with the continuation stopped by the execution limit, and the same runtime must then evaluate `1 + 1` to 2.",
+      "`requires: \"pending\"` marks a case whose `wait` must be a real async binding; a runtime that has none (C#) or refuses one in this call (the JS/WASM synchronous sandbox) skips it.",
+      "`@xriptjs/runtime-node` meets this only when created with `budgetContinuations: true`; its default shares the host's microtask queue, where no `vm` timeout reaches. Its runner creates the runtime with that option and runs the cases in a child process, since a stopped continuation aborts a process that has `async_hooks` active (see `spec/execution.md`)."
+    ],
+    "manifest": {
+      "xript": "0.10",
+      "name": "continuation-escape-probe",
+      "limits": { "timeout_ms": 200 },
+      "bindings": {
+        "wait": { "description": "Resolves after a delay.", "async": true, "params": [{ "name": "ms", "type": "number" }] }
+      }
+    },
+    "cases": [
+      {
+        "name": "a continuation after await null that never stops",
+        "script": "await null; while (true) {}"
+      },
+      {
+        "name": "a continuation after an async binding that never stops",
+        "requires": "pending",
+        "script": "await wait(10); while (true) {}"
+      },
+      {
+        "name": "a then callback that never stops, awaited by the call",
+        "script": "await Promise.resolve().then(function () { while (true) {} });"
+      },
+      {
+        "name": "a then callback that never stops, after an async binding the call does not wait for",
+        "requires": "pending",
+        "outlives": true,
+        "script": "wait(20).then(function () { while (true) {} }); return 1;"
+      }
+    ]
+  }
 }

@@ -231,6 +231,7 @@ internal sealed class CallbackScope : IDisposable
             throw new CallbackException(binding, "limit");
 
         var jsArgs = args.Select(arg => _toJs(arg, binding)).ToArray();
+        var resumeHostTime = _engine.Constraints.Find<CallDeadlineConstraint>()?.SuspendHost();
         try
         {
             var result = _engine.Call(function, JsValue.Undefined, jsArgs);
@@ -249,6 +250,10 @@ internal sealed class CallbackScope : IDisposable
         {
             Fatal = ex;
             throw new CallbackException(binding, "limit");
+        }
+        finally
+        {
+            resumeHostTime?.Invoke();
         }
     }
 
@@ -283,7 +288,7 @@ internal sealed class CallbackScope : IDisposable
     internal static bool IsThenable(JsValue value)
     {
         if (value.IsPromise()) return true;
-        return value is ObjectInstance obj && obj.Get("then") is { } then && then.IsObject() && then.AsObject() is Jint.Native.Function.Function;
+        return value is ObjectInstance obj && HandlerFailures.ReadUnshared(obj, "then") is { } then && then.IsObject() && then.AsObject() is Jint.Native.Function.Function;
     }
 
     /// <summary>
@@ -307,8 +312,8 @@ internal sealed class CallbackScope : IDisposable
         }
         if (error is ObjectInstance obj)
         {
-            var name = obj.Get("name");
-            var message = obj.Get("message");
+            var name = HandlerFailures.ReadUnshared(obj, "name");
+            var message = HandlerFailures.ReadUnshared(obj, "message");
             var text = message.IsString() ? message.AsString()
                 : message.IsNumber() || message.IsBoolean() ? Jint.Runtime.TypeConverter.ToString(message)
                 : "callback threw";

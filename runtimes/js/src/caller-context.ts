@@ -1,3 +1,5 @@
+import type { Park } from "./host-clock.js";
+
 interface CallerFrame {
 	readonly modId: string | null;
 }
@@ -5,6 +7,8 @@ interface CallerFrame {
 /** One logical call's frames. An async call gets its own, so its resumptions cannot see another's. */
 export interface CallerLane {
 	readonly frames: CallerFrame[];
+	/** Times the call parked on its async bindings, on a runtime that does not charge host time. */
+	readonly park?: Park;
 }
 
 /**
@@ -17,7 +21,9 @@ export interface CallerLane {
  * enters it: the call's synchronous start, the resumption after an async binding settles, and
  * each drain of the job queue that follows. Each of those enters the call's lane with
  * `within`, so a call resumed after another started is still credited to its own mod. Once the
- * call settles its lane is emptied, and a continuation that outlives it runs on behalf of no mod.
+ * call settles its lane is emptied; the jobs an async binding's settling queues after that run
+ * with the mod that called the binding entered again, so a continuation that outlives its call
+ * is still credited to it.
  */
 export class CallerContext {
 	private readonly root: CallerLane = { frames: [] };
@@ -51,8 +57,8 @@ export class CallerContext {
 	}
 
 	/** Runs `fn` as `modId` in a lane of its own, for as long as the call it starts lasts. */
-	async runAsync<T>(modId: string | null, fn: () => Promise<T>): Promise<T> {
-		const lane: CallerLane = { frames: [{ modId }] };
+	async runAsync<T>(modId: string | null, fn: () => Promise<T>, park?: Park): Promise<T> {
+		const lane: CallerLane = { frames: [{ modId }], park };
 		try {
 			return await this.within(lane, fn);
 		} finally {
@@ -69,11 +75,18 @@ export class CallerContext {
 	within<T>(lane: CallerLane, fn: () => T): T {
 		const previous = this.active;
 		this.active = lane;
+		lane.park?.enter();
 		try {
 			return fn();
 		} finally {
+			lane.park?.leave();
 			this.active = previous;
 		}
+	}
+
+	/** The mod of the frame at `index` from the bottom, or `null` when there is none. */
+	ownerAt(index: number): string | null {
+		return this.active.frames[index]?.modId ?? null;
 	}
 
 	/** How many frames are open, for `unwindTo`. */

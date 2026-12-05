@@ -1,5 +1,5 @@
 {
-	"$schema": "https://xript.dev/schema/manifest/v0.9.json",
+	"$schema": "https://xript.dev/schema/manifest/v0.11.json",
 	"xript": "0.9",
 	"name": "svelte-fragment-renderer",
 	"version": "1.0.0",

@@ -799,12 +799,13 @@ function generateHooksNamespace(hooks: Record<string, HookDef>, slots?: SlotDef[
 	return lines.join("\n");
 }
 
+const FRAGMENT_LIFECYCLE_HANDLER =
+	`(bindings: Record<string, unknown> | undefined, fragment: ${RESERVED_IDENTIFIER_PREFIX}FragmentProxy) => void`;
+
 function fragmentLifecycles(): Array<[string, string]> {
 	return ["mount", "unmount", "update", "suspend", "resume"].map((lifecycle) => [
 		lifecycle,
-		lifecycle === "update"
-			? `(bindings: Record<string, unknown>, fragment: ${RESERVED_IDENTIFIER_PREFIX}FragmentProxy) => void`
-			: `(fragment: ${RESERVED_IDENTIFIER_PREFIX}FragmentProxy) => void`,
+		FRAGMENT_LIFECYCLE_HANDLER,
 	]);
 }
 
@@ -817,10 +818,7 @@ function generateFragmentHooksNamespace(): string {
 	const lifecycles = ["mount", "unmount", "update", "suspend", "resume"];
 	for (let i = 0; i < lifecycles.length; i++) {
 		const lc = lifecycles[i];
-		const handlerType = lc === "update"
-			? `(bindings: Record<string, unknown>, fragment: ${RESERVED_IDENTIFIER_PREFIX}FragmentProxy) => void`
-			: `(fragment: ${RESERVED_IDENTIFIER_PREFIX}FragmentProxy) => void`;
-		lines.push(indent(`function ${lc}(fragmentId: string, handler: ${handlerType}): void;`, 1));
+		lines.push(indent(`function ${lc}(fragmentId: string, handler: ${FRAGMENT_LIFECYCLE_HANDLER}): void;`, 1));
 		if (i < lifecycles.length - 1) lines.push("");
 	}
 

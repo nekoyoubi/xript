@@ -652,7 +652,11 @@ export function sanitizeHtmlString(input: string): {
 	};
 }
 
-function matchesJsonType(value: PropValue, type: string | string[]): boolean {
+/**
+ * Whether a prop value satisfies a vocabulary's declared JSON Schema `type`. A type name
+ * outside the seven JSON types matches anything.
+ */
+export function matchesJsonType(value: PropValue, type: string | string[]): boolean {
 	const types = Array.isArray(type) ? type : [type];
 	return types.some(candidate => matchesSingleType(value, candidate));
 }

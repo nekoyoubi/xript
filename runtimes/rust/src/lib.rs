@@ -1,3 +1,4 @@
+mod bytecode;
 pub mod callback;
 pub mod caller_context;
 pub mod cap_match;
@@ -6,6 +7,7 @@ pub mod commands;
 pub mod debug;
 mod deprecation;
 mod dispatch;
+mod entry_scan;
 #[cfg_attr(not(feature = "threads"), allow(dead_code))]
 mod bus_hub;
 mod error;
@@ -14,13 +16,16 @@ pub mod fragment;
 #[cfg(feature = "threads")]
 pub mod handle;
 pub mod local;
+mod hook_error;
 mod host_call;
+mod host_time;
 mod internals;
 mod manifest;
 mod manifest_builders;
 mod marshal;
 pub mod mod_load;
 pub mod module;
+mod notice;
 pub mod pending;
 #[cfg(feature = "threads")]
 pub mod pool;
@@ -51,9 +56,10 @@ pub use commands::{
     ResolvedCommand, COMMAND_SLOT_ACCEPT,
 };
 pub use error::{Result, ValidationIssue, XriptError};
+pub use hook_error::{HookError, HookErrorKind, HookErrorSink, UnhandledRejection, UnhandledRejectionSink};
 pub use mod_load::{
-    looks_like_markup, EntryErrorPolicy, ModDiagnostic, ModDiagnosticCode, ModDiagnosticSeverity,
-    ModDiagnosticSink,
+    looks_like_markup, EntryErrorPolicy, ExportRefPolicy, ModDiagnostic, ModDiagnosticCode,
+    ModDiagnosticSeverity, ModDiagnosticSink,
 };
 pub use fragment::{
     FragmentCondition, FragmentInstance, FragmentOptions, FragmentResult, ModInstance,
@@ -109,7 +115,7 @@ pub use sandbox::{
     AsyncHostFn, AuditDecision, AuditEvent, AuditSink, CancellationToken, ConsoleHandler, ExecutionResult,
     AccessorGetFn, AccessorSetFn, HardLimits, HostAccessor, HostBindings, HostFn, HostNamespaceMember, LogSeverity, NamespaceBuilder,
     resolve_role_all_from, resolve_role_from, resolve_slot_from, CallTokenScope, RoleResolution,
-    RuntimeMode, RuntimeOptions, RuntimeProbe, SeveritySink, SharedMods, SlotContribution, TaggedResult, HandlerIndex, FILL_INDEX,
+    HostTime, RuntimeMode, RuntimeOptions, RuntimeProbe, SeveritySink, SharedMods, SlotContribution, TaggedResult, HandlerIndex, FILL_INDEX,
     XriptRuntime,
 };
 
@@ -3674,6 +3680,7 @@ mod tests {
             interrupted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lane: None,
+            host: None,
         }
     }
 

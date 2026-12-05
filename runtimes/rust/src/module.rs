@@ -21,7 +21,7 @@ fn contains_require_call(source: &str) -> bool {
     let mut idx = 0;
     while let Some(found) = source[idx..].find("require") {
         let pos = idx + found;
-        let before_ok = pos == 0 || !is_ident_char(bytes[pos - 1]);
+        let before_ok = pos == 0 || (!is_ident_char(bytes[pos - 1]) && !follows_member_dot(bytes, pos));
         let mut after = pos + "require".len();
         while after < bytes.len() && (bytes[after] == b' ' || bytes[after] == b'\t') {
             after += 1;
@@ -33,6 +33,16 @@ fn contains_require_call(source: &str) -> bool {
         idx = pos + "require".len();
     }
     false
+}
+
+/// True when the nearest non-whitespace byte before `pos` is a `.`, so the
+/// name at `pos` is a member access (`quest.require`, `quest?.require`).
+fn follows_member_dot(bytes: &[u8], pos: usize) -> bool {
+    bytes[..pos]
+        .iter()
+        .rev()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .is_some_and(|b| *b == b'.')
 }
 
 fn contains_exports_assignment(source: &str) -> bool {
@@ -99,63 +109,240 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-/// Replaces the contents of string literals and comments with spaces so the
-/// CommonJS and import detectors do not match artifacts that appear inside
-/// quoted text or comments. Conservative — favors keeping structure over
-/// perfect tokenization.
+/// Replaces the contents of string literals, template text, regular
+/// expression literals and comments with spaces so the CommonJS and import
+/// detectors do not match artifacts that appear inside them. A template's
+/// `${...}` substitutions are code, and stay.
 fn strip_strings_and_comments(source: &str) -> String {
+    lex(source).text
+}
+
+/// Words after which a value is expected, so a `/` starts a regular
+/// expression rather than dividing.
+const OPERATOR_WORDS: [&str; 16] = [
+    "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield",
+    "await", "extends", "default",
+];
+
+/// The code token a `/` follows, which decides whether it starts a regular
+/// expression.
+#[derive(Clone, Copy, PartialEq)]
+enum Prev {
+    Start,
+    /// A punctuator, with whether it doubled a `+` or `-` (`++`, `--`).
+    Punct(u8, bool),
+    /// A word, with whether a value is expected after it.
+    Word(bool),
+    Value,
+}
+
+impl Prev {
+    fn allows_regex(self) -> bool {
+        match self {
+            Prev::Start => true,
+            Prev::Punct(c, doubled) => !matches!(c, b')' | b']') && !doubled,
+            Prev::Word(expects_value) => expects_value,
+            Prev::Value => false,
+        }
+    }
+}
+
+fn is_word_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn is_word_part(b: u8) -> bool {
+    is_word_start(b) || b.is_ascii_digit()
+}
+
+fn blank(out: &mut String, b: u8) {
+    out.push(if b == b'\n' { '\n' } else { ' ' });
+}
+
+/// Blanks template text from `i` to the closing backtick (consumed) or the
+/// next `${` (consumed), recording the text as a literal at its offset.
+/// Returns where scanning resumes and whether a substitution opened.
+fn template_text(bytes: &[u8], mut i: usize, out: &mut String, literals: &mut Vec<(usize, String)>) -> (usize, bool) {
+    let start = out.len();
+    let mut literal = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                literal.push(bytes[i] as char);
+                literal.push(bytes[i + 1] as char);
+                blank(out, bytes[i]);
+                blank(out, bytes[i + 1]);
+                i += 2;
+            }
+            b'`' => {
+                out.push(' ');
+                literals.push((start, literal));
+                return (i + 1, false);
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                out.push_str("  ");
+                literals.push((start, literal));
+                return (i + 2, true);
+            }
+            b => {
+                literal.push(b as char);
+                blank(out, b);
+                i += 1;
+            }
+        }
+    }
+    literals.push((start, literal));
+    (i, false)
+}
+
+/// One pass over `source`: comments, string literals, template text and
+/// regular expression literals blanked (newlines kept), code kept, and every
+/// string literal and template chunk recorded with its offset in the result.
+/// Nesting (templates inside substitutions) is tracked on a heap stack.
+fn lex(source: &str) -> StrippedWithSpecifiers {
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
+    let mut literals: Vec<(usize, String)> = Vec::new();
+    let mut substitutions: Vec<usize> = Vec::new();
+    let mut prev = Prev::Start;
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
+        let next = bytes.get(i + 1).copied();
         match c {
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+            b'/' if next == Some(b'/') => {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     out.push(' ');
                     i += 1;
                 }
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                out.push(' ');
-                out.push(' ');
+            b'/' if next == Some(b'*') => {
+                out.push_str("  ");
                 i += 2;
                 while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
-                    out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                    blank(&mut out, bytes[i]);
                     i += 1;
                 }
                 if i < bytes.len() {
-                    out.push(' ');
-                    out.push(' ');
+                    out.push_str("  ");
                     i += 2;
                 }
             }
-            b'"' | b'\'' | b'`' => {
-                let quote = c;
+            b'"' | b'\'' => {
+                let start = out.len();
+                let mut literal = String::new();
                 out.push(' ');
                 i += 1;
-                while i < bytes.len() && bytes[i] != quote {
+                while i < bytes.len() && bytes[i] != c && bytes[i] != b'\n' {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        out.push(' ');
-                        out.push(' ');
+                        literal.push(bytes[i] as char);
+                        literal.push(bytes[i + 1] as char);
+                        blank(&mut out, bytes[i]);
+                        blank(&mut out, bytes[i + 1]);
                         i += 2;
                         continue;
                     }
-                    out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                    literal.push(bytes[i] as char);
+                    blank(&mut out, bytes[i]);
                     i += 1;
                 }
-                if i < bytes.len() {
+                if i < bytes.len() && bytes[i] == c {
                     out.push(' ');
                     i += 1;
                 }
+                literals.push((start, literal));
+                prev = Prev::Value;
+            }
+            b'`' => {
+                out.push(' ');
+                let (resume, opened) = template_text(bytes, i + 1, &mut out, &mut literals);
+                i = resume;
+                if opened {
+                    substitutions.push(0);
+                    prev = Prev::Start;
+                } else {
+                    prev = Prev::Value;
+                }
+            }
+            b'}' if substitutions.last() == Some(&0) => {
+                substitutions.pop();
+                out.push(' ');
+                let (resume, opened) = template_text(bytes, i + 1, &mut out, &mut literals);
+                i = resume;
+                if opened {
+                    substitutions.push(0);
+                    prev = Prev::Start;
+                } else {
+                    prev = Prev::Value;
+                }
+            }
+            b'/' if prev.allows_regex() => {
+                let mut in_class = false;
+                out.push(' ');
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    let b = bytes[i];
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        blank(&mut out, b);
+                        blank(&mut out, bytes[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    out.push(' ');
+                    i += 1;
+                    if b == b'[' {
+                        in_class = true;
+                    } else if b == b']' {
+                        in_class = false;
+                    } else if b == b'/' && !in_class {
+                        break;
+                    }
+                }
+                while i < bytes.len() && is_word_part(bytes[i]) {
+                    out.push(' ');
+                    i += 1;
+                }
+                prev = Prev::Value;
+            }
+            b if is_word_start(b) => {
+                let after_dot = matches!(prev, Prev::Punct(b'.', _));
+                let start = i;
+                while i < bytes.len() && is_word_part(bytes[i]) {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+                let word = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
+                prev = Prev::Word(!after_dot && OPERATOR_WORDS.contains(&word));
+            }
+            b if b.is_ascii_digit() => {
+                while i < bytes.len() && (is_word_part(bytes[i]) || bytes[i] == b'.') {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+                prev = Prev::Value;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                out.push(c as char);
+                i += 1;
             }
             _ => {
+                if c == b'{'
+                    && let Some(depth) = substitutions.last_mut()
+                {
+                    *depth += 1;
+                } else if c == b'}'
+                    && let Some(depth) = substitutions.last_mut()
+                {
+                    *depth -= 1;
+                }
+                let doubled = matches!(c, b'+' | b'-') && i > 0 && bytes[i - 1] == c;
+                prev = Prev::Punct(c, doubled);
                 out.push(c as char);
                 i += 1;
             }
         }
     }
-    out
+    StrippedWithSpecifiers { text: out, specifiers: literals }
 }
 
 /// Scans module entry source for static `import`/`export ... from` specifiers
@@ -177,72 +364,11 @@ struct StrippedWithSpecifiers {
     specifiers: Vec<(usize, String)>,
 }
 
-/// Like [`strip_strings_and_comments`] but records the byte offset and literal
-/// value of every string literal so the import scanner can recover the
-/// specifier text that follows an `import`/`from`/`import(` keyword.
+/// [`lex`]: the stripped text plus every string literal and template chunk,
+/// so the import scanner can recover the specifier text that follows an
+/// `import`/`from`/`import(` keyword.
 fn strip_strings_and_comments_keep_specifiers(source: &str) -> StrippedWithSpecifiers {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut specifiers: Vec<(usize, String)> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match c {
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    out.push(' ');
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                out.push(' ');
-                out.push(' ');
-                i += 2;
-                while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
-                    out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    out.push(' ');
-                    out.push(' ');
-                    i += 2;
-                }
-            }
-            b'"' | b'\'' | b'`' => {
-                let quote = c;
-                let literal_start = out.len();
-                let mut literal = String::new();
-                out.push(' ');
-                i += 1;
-                while i < bytes.len() && bytes[i] != quote {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        out.push(' ');
-                        out.push(' ');
-                        literal.push(bytes[i] as char);
-                        literal.push(bytes[i + 1] as char);
-                        i += 2;
-                        continue;
-                    }
-                    out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
-                    literal.push(bytes[i] as char);
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    out.push(' ');
-                    i += 1;
-                }
-                specifiers.push((literal_start, literal));
-            }
-            _ => {
-                out.push(c as char);
-                i += 1;
-            }
-        }
-    }
-    StrippedWithSpecifiers {
-        text: out,
-        specifiers,
-    }
+    lex(source)
 }
 
 /// Decides whether the string literal at `clean_pos` is an import/export
@@ -402,11 +528,46 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_inside_a_regex_literal_hides_nothing() {
+        assert_eq!(detect_commonjs("var r = /\"/g; module.exports = r;"), Some("module.exports"));
+        assert_eq!(detect_commonjs("/'/; exports.x = 1;"), Some("exports.x"));
+        assert_eq!(detect_commonjs("if (/[/']/.test(s)) require('fs');"), Some("require()"));
+    }
+
+    #[test]
+    fn a_template_substitution_is_scanned_as_code() {
+        assert_eq!(detect_commonjs("var s = `${require('fs')}`;"), Some("require()"));
+        assert_eq!(detect_commonjs("var s = `a${ `b${ { k: module.exports } }` }c`;"), Some("module.exports"));
+        assert_eq!(detect_commonjs("var s = `require('fs') ${1} module.exports`;"), None);
+    }
+
+    #[test]
+    fn division_is_not_a_regex() {
+        assert_eq!(detect_commonjs("var a = 4 / 2; var s = '/require(x)/';"), None);
+        assert_eq!(detect_commonjs("var a = (b) / 2 / c; var t = \"'\";"), None);
+        assert_eq!(detect_commonjs("i++ / 2; var q = '/'; var z = 1 / 2;"), None);
+    }
+
+    #[test]
     fn ignores_xript_exports_register() {
         assert_eq!(
             detect_commonjs("xript.exports.register('a', function(){});"),
             None
         );
+    }
+
+    #[test]
+    fn a_member_call_named_require_is_not_commonjs() {
+        assert_eq!(detect_commonjs("quest.require('a');"), None);
+        assert_eq!(detect_commonjs("quest?.require('a');"), None);
+        assert_eq!(detect_commonjs("quest. require('a');"), None);
+        assert_eq!(detect_commonjs("quest\n\t.require('a');"), None);
+    }
+
+    #[test]
+    fn a_bare_require_call_after_a_statement_is_commonjs() {
+        assert_eq!(detect_commonjs("var a = 1;\nrequire('a');"), Some("require()"));
+        assert_eq!(detect_commonjs("f(require('a'));"), Some("require()"));
     }
 
     #[test]

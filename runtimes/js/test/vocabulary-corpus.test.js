@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { treeToJsml } from "@xriptjs/sanitize";
-import { sanitizeSource, FragmentFormatError } from "../dist/index.js";
+import { resolveFormatProfile, treeToJsml } from "@xriptjs/sanitize";
+import { sanitizeSource, processTree, FragmentFormatError } from "../dist/index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const corpusPath = resolve(__dirname, "../../../spec/fragment-vocabulary-tests.json");
@@ -81,6 +81,17 @@ describe("fragment vocabulary conformance corpus", () => {
 				testCase.expected.strippedAttributes,
 				"strippedAttributes",
 			);
+
+			if (testCase.bindings !== undefined) {
+				const profile = resolveFormatProfile(testCase.format, options.formats, options.vocabularies);
+				const bound = processTree(result.tree, testCase.bindings, profile);
+				assert.deepEqual(treeToCorpusJson(bound.tree), testCase.expected.bound.tree, "bound tree");
+				assert.deepEqual(
+					diagnosticsToCorpusJson(bound.diagnostics),
+					testCase.expected.bound.diagnostics,
+					"bound diagnostics",
+				);
+			}
 		});
 	}
 });

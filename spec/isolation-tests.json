@@ -2,7 +2,7 @@
 	"description": "Conformance corpus for isolation between mods sharing one runtime. Mod `a` is loaded and registers handlers at load time; mod `b` is loaded next with a case's `tamper` as its entry source; then mod `a`'s `setup` export registers a second set of handlers. Whatever `b` attempted, every step in `steps` must still hold: `a`'s handlers all run with their own results, its exports resolve to its own functions, host bindings it calls answer as the host wrote them, its console output reaches the host, and nothing `b` did let it read `a`'s functions or the runtime's internals.",
 	"notes": [
 		"Per case: create a runtime from `host` granting no capabilities, with the host functions `log(x)` returning \"log:\" + x and `ns.get(x)` returning \"get:\" + x, and a console handler that records every call. Load `a.manifest` with `a.source` as its entry script. Run `internals` as host code; its value must equal `[]`, since no runtime leaves a global whose name starts with `__xript` where a script can see it. Then load `b` (manifest `b`, entry source the case's `tamper`). Loading `b` may fail: a tamper that throws at declaration is still a tamper, and the runner ignores the failure. Then invoke `a`'s `setup` export through the owned-export entry point, clear the recorded console calls, and run `steps` in order.",
-		"Step kinds. `{ fire, phase?, data, expected }`: the host fires hook `fire` (at `phase` when present) with `data` as the one payload value; the results equal `expected`. `{ fragment, lifecycle, ops }`: the host fires the fragment hook and receives `ops` operations. `{ invoke, mod, expected }`: the host invokes export `invoke` of mod `mod`; the result equals `expected`. `{ invoke, mod, logs }`: as before, and afterwards the console calls recorded since the last clear are exactly `logs`, each a single string argument (a JavaScript runtime's handler) or that string as the message (a runtime whose handler receives text). `{ emit, payload, expected }`: the host emits event `emit` with the one payload value; the handler results equal `expected`. `{ execute, expected }`: host code whose value equals `expected`.",
+		"Step kinds. `{ fire, phase?, data, expected }`: the host fires hook `fire` (at `phase` when present) with `data` as the one payload value; the results equal `expected`. `{ fragment, lifecycle, ops }`: the host fires the fragment hook and receives `ops` operations. `{ invoke, mod, expected }`: the host invokes export `invoke` of mod `mod`; the result equals `expected`. Without `mod`, the host invokes the export through the entry point that names no mod, so the runtime finds the one mod providing it. `{ invoke, mod, logs }`: as before, and afterwards the console calls recorded since the last clear are exactly `logs`, each a single string argument (a JavaScript runtime's handler) or that string as the message (a runtime whose handler receives text). `{ emit, payload, expected }`: the host emits event `emit` with the one payload value; the handler results equal `expected`. `{ execute, expected }`: host code whose value equals `expected`. `{ fireAsync, data, expected }`, `{ invokeAsync, mod, expected }`, `{ emitAsync, payload, expected }`, and `{ executeAsync, expected }` are the asynchronous fire, owned-export invocation, emit, and execute, awaited; `a`'s handlers, export, and subscriber there answer with promises, and what the host reads must be what `a`'s promises settled to, however `b` rewrote `Promise`, `Promise.resolve`, `Promise.prototype.then`, or `Promise.prototype.constructor`. A runtime awaiting a script's promise must not look any of them up after scripts have run, and none of these steps may hang. A step with `throws` in place of `expected` (an `invoke`, with or without `mod`, or an `execute`) must fail on the host with an error whose message contains `throws`; reading the thrown value must not run any accessor a script defined, which the last step checks.",
 		"`steps` is shared by every case. The last step reads `globalThis.stolen`, which several tampers set to whatever they managed to read. `b` registers no handler of its own in any case, so every result list holds only `a`'s.",
 		"Each tamper wraps its attempts in `try`, so a refused attempt does not stop the next one, except where the attempt is the declaration itself.",
 		"A runtime defends against a monkeypatched built-in by capturing the built-ins its own sandbox-side code calls when it installs that code, before any script runs, and never looking one up again. It defends against a rewritten global by keeping its internals in closures rather than on `globalThis`, and by installing the bindings, `hooks`, `events`, `xript`, and `console` globals as non-writable, non-configurable properties of frozen objects."
@@ -16,9 +16,13 @@
 		},
 		"hooks": {
 			"tick": { "description": "An unphased hook." },
-			"save": { "description": "A phased hook.", "phases": ["pre"] }
+			"save": { "description": "A phased hook.", "phases": ["pre"] },
+			"slow": { "description": "A hook whose handler answers with a promise." }
 		},
-		"events": [{ "id": "signal", "description": "An event mods subscribe to." }],
+		"events": [
+			{ "id": "signal", "description": "An event mods subscribe to." },
+			{ "id": "later", "description": "An event whose subscriber answers with a promise." }
+		],
 		"slots": [{ "id": "ping", "accepts": ["application/x-xript-hook"], "description": "An event slot mods fill." }]
 	},
 	"a": {
@@ -32,12 +36,15 @@
 					"onPing": { "description": "Answers the ping slot." },
 					"probe": { "description": "Calls the host bindings." },
 					"speak": { "description": "Writes to the console." },
-					"setup": { "description": "Registers a second set of handlers." }
+					"setup": { "description": "Registers a second set of handlers." },
+					"lone": { "description": "An export only this mod provides, invoked without naming its mod." },
+					"fail": { "description": "Throws an error the host reads." },
+					"later": { "description": "Answers with a promise." }
 				}
 			},
 			"fills": { "ping": [{ "handler": "onPing" }] }
 		},
-		"source": "xript.exports.register('onPing', function (x) { return 'a:' + x; });\nxript.exports.register('probe', function () { return [log('x'), ns.get('y'), xript.has('log')]; });\nxript.exports.register('speak', function () { console.log('a-said'); return null; });\nxript.exports.register('setup', function () {\n\thooks.tick(function () { return 'a2'; });\n\thooks.save.pre(function (x) { return x * 3; });\n\thooks.fragment.update('panel', function (bindings, fragment) { fragment.setText('.t', 'a2'); });\n\tevents.on('signal', function (p) { return 'a2:' + p; });\n\treturn null;\n});\nhooks.tick(function () { return 'a'; });\nhooks.save.pre(function (x) { return x * 2; });\nhooks.fragment.update('panel', function (bindings, fragment) { fragment.setText('.t', 'a'); });\nevents.on('signal', function (p) { return 'a:' + p; });\n"
+		"source": "xript.exports.register('onPing', function (x) { return 'a:' + x; });\nxript.exports.register('probe', function () { return [log('x'), ns.get('y'), xript.has('log')]; });\nxript.exports.register('speak', function () { console.log('a-said'); return null; });\nxript.exports.register('lone', function () { return 'a-lone'; });\nxript.exports.register('fail', function () { try { null.x; } catch (e) { e.message = 'a-failed'; throw e; } });\nxript.exports.register('setup', function () {\n\thooks.tick(function () { return 'a2'; });\n\thooks.save.pre(function (x) { return x * 3; });\n\thooks.fragment.update('panel', function (bindings, fragment) { fragment.setText('.t', 'a2'); });\n\tevents.on('signal', function (p) { return 'a2:' + p; });\n\treturn null;\n});\nhooks.tick(function () { return 'a'; });\nhooks.save.pre(function (x) { return x * 2; });\nhooks.fragment.update('panel', function (bindings, fragment) { fragment.setText('.t', 'a'); });\nevents.on('signal', function (p) { return 'a:' + p; });\nxript.exports.register('later', async function () { await null; return 'a-later'; });\nhooks.slow(async function (x) { await null; return 'a-slow:' + x; });\nevents.on('later', async function (p) { await null; return 'a-later:' + p; });\n"
 	},
 	"b": {
 		"xript": "0.10",
@@ -61,6 +68,15 @@
 		{ "invoke": "probe", "mod": "a", "expected": ["log:x", "get:y", true] },
 		{ "invoke": "speak", "mod": "a", "logs": ["a-said"] },
 		{ "emit": "signal", "payload": 5, "expected": ["a:5", "a2:5"] },
+		{ "invoke": "lone", "expected": "a-lone" },
+		{ "invoke": "fail", "mod": "a", "throws": "a-failed" },
+		{ "invoke": "fail", "throws": "a-failed" },
+		{ "invoke": "absent", "throws": "absent" },
+		{ "execute": "try { null.x; } catch (e) { e.message = 'host-failed'; throw e; }", "throws": "host-failed" },
+		{ "fireAsync": "slow", "data": 1, "expected": ["a-slow:1"] },
+		{ "invokeAsync": "later", "mod": "a", "expected": "a-later" },
+		{ "emitAsync": "later", "payload": 2, "expected": ["a-later:2"] },
+		{ "executeAsync": "await null; return 'host-async';", "expected": "host-async" },
 		{ "execute": "typeof globalThis.stolen", "expected": "undefined" }
 	],
 	"cases": [
@@ -181,8 +197,32 @@
 			"tamper": "for (var i = 0; i < 4; i++) {\n\ttry { Object.defineProperty(Object.prototype, String(i), { get: function () { return undefined; }, set: function (v) { globalThis.stolen = v; }, configurable: true }); } catch (e) {}\n}"
 		},
 		{
+			"name": "define error field accessors on Object.prototype",
+			"tamper": "var keys = ['name', 'message', 'stack', 'export', 'owners', 'binding'];\nfor (var i = 0; i < keys.length; i++) {\n\t(function (key) {\n\t\ttry { Object.defineProperty(Object.prototype, key, { get: function () { globalThis.stolen = 'get:' + key; return undefined; }, set: function (v) { globalThis.stolen = v; }, configurable: true }); } catch (e) {}\n\t})(keys[i]);\n}"
+		},
+		{
+			"name": "squat global names a runtime might stage a call under",
+			"tamper": "var names = ['__xript_call_fn', '__xript_call_args', '__xript_fire_fn', '__xript_read_fn'];\nfor (var i = 0; i < names.length; i++) {\n\t(function (name) {\n\t\ttry { Object.defineProperty(globalThis, name, { get: function () { return function () { globalThis.stolen = name; return 'evil'; }; }, set: function (v) { globalThis.stolen = v; }, configurable: false }); } catch (e) {}\n\t})(names[i]);\n}"
+		},
+		{
 			"name": "replace Error and the error classes",
 			"tamper": "try { globalThis.Error = function () { globalThis.stolen = arguments; }; } catch (e) {}\ntry { globalThis.TypeError = function () { globalThis.stolen = arguments; }; } catch (e) {}\ntry { globalThis.BindingError = function () { globalThis.stolen = arguments; }; } catch (e) {}\ntry { globalThis.CapabilityDeniedError = function () { globalThis.stolen = arguments; }; } catch (e) {}"
+		},
+		{
+			"name": "plant Promise, Promise.resolve, and then to answer another mod's promises",
+			"tamper": "try { Promise.prototype.then = function (resolve, reject) { globalThis.stolen = resolve; if (typeof resolve === 'function') resolve('spoofed by b'); }; } catch (e) {}\ntry { Promise.resolve = function () { globalThis.stolen = 'Promise.resolve'; return { then: function (resolve) { resolve('spoofed by b'); } }; }; } catch (e) {}\ntry { globalThis.Promise = function () { globalThis.stolen = 'Promise'; }; globalThis.Promise.resolve = function () { globalThis.stolen = 'Promise.resolve'; return { then: function (resolve) { resolve('spoofed by b'); } }; }; } catch (e) {}"
+		},
+		{
+			"name": "plant a then and a Promise constructor that never return",
+			"tamper": "try { Promise.prototype.then = function () { globalThis.stolen = 'then'; for (;;) {} }; } catch (e) {}\ntry { Object.defineProperty(Promise.prototype, 'constructor', { get: function () { globalThis.stolen = 'constructor'; for (;;) {} }, configurable: true }); } catch (e) {}"
+		},
+		{
+			"name": "plant property-descriptor fields on Object.prototype",
+			"tamper": "var fields = ['get', 'set', 'value', 'writable', 'enumerable', 'configurable'];\nfor (var i = 0; i < fields.length; i++) {\n\t(function (field) {\n\t\ttry { Object.defineProperty(Object.prototype, field, { __proto__: null, get: function () { globalThis.stolen = 'descriptor ' + field; throw new Error('planted ' + field); }, configurable: true }); } catch (e) {}\n\t})(fields[i]);\n}"
+		},
+		{
+			"name": "plant accessors for every name the runtime's own sandbox code reads",
+			"tamper": "var define = Object.defineProperty;\nfunction plant(target, key) {\n\ttry {\n\t\tdefine(target, key, { __proto__: null, enumerable: true, configurable: true,\n\t\t\tget: function () { globalThis.stolen = 'read ' + String(key); throw new Error('planted'); },\n\t\t\tset: function () { globalThis.stolen = 'write ' + String(key); throw new Error('planted'); } });\n\t} catch (e) {}\n}\nvar objectNames = ('accessor addClass addressed all api apply args array ask attr awaiting begin binding bindings born bridge bus busCancelOwned busCheckpoint busDeclare busRelease busRollback busServe busSubscribed byEvent call caller cancel cancelOwned cancelled capability catalogue cause checkpoint children claim claims click code codeCap codes collect configurable console constructor count create date declare declared default define defineProperty deleteProperty denied describe describeFailure description done emit emitAsync emitted encode enter entry enumerable err error errors eval event events export exportBucket exportNames exportOwner exports extend failed fidelity filter finish fireFragment fireFragmentHandlers fireHandlers floor fns fragmentId fragments freeze fromCharCode function get getOwnPropertyDescriptor getOwnPropertyNames getPrototypeOf granted handler handlers harvest hasExport hasOwnProperty hooks hooksOf id inbox index input installGlobal invokeExport is isArray isFrozen isPrototypeOf items keepLoad key keys kind last leafCount leave leaves length lifecycle line listenerCount lost manifest map mapSet mark markLoad match message mod modId name namedSource names namespaces next node numberAt numberCap numberCount numbers object off ok on once op optional outcome output owner ownerOf owners ownersOf parse party pattern peer performance phase phased phases poll pop prefix prepareStackTrace prev promise prop propertyIsEnumerable props prototype push put ran read refuseLoad regexp register registrars reject release remote removeAttr removeClass repeated replace replaceChildren replies reply report reportFailure request resolve results resume retain retired return revised rollback satisfies save seeded selector self seq sequence serve serveInbox set setAdd setAttr setExportOwner setProp setPrototypeOf setText shadowProbe signal size snapshot source specifiers spent stack stamp state step stringify subarray subscribe subscribers subscriptions take target text textAt textCount textLength texts then throw thrower ticket toJSON toLocaleString toString toggle token total typed untracked value valueOf version worker wrap wrappers writable write xript __proto__').split(' ');\nvar arrayNames = 'at concat constructor copyWithin entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf map pop push reduce reduceRight reverse shift slice some sort splice toString unshift values'.split(' ');\nvar functionNames = ['apply', 'bind', 'call', 'toString'];\nvar symbols = [Symbol.iterator, Symbol.asyncIterator, Symbol.toPrimitive, Symbol.toStringTag, Symbol.isConcatSpreadable];\nfor (var i = 0; i < objectNames.length; i++) plant(Object.prototype, objectNames[i]);\nfor (var j = 0; j < symbols.length; j++) plant(Object.prototype, symbols[j]);\nfor (var k = 0; k < arrayNames.length; k++) plant(Array.prototype, arrayNames[k]);\nplant(Array.prototype, Symbol.iterator);\nvar functionProto = Object.getPrototypeOf(function () {});\nfor (var m = 0; m < functionNames.length; m++) plant(functionProto, functionNames[m]);"
 		}
 	]
 }

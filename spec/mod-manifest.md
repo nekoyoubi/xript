@@ -83,7 +83,35 @@ Loading is loud by default:
 - **An entry script the host did not supply is a load error** naming the mod and the script (`MissingEntryScriptError` and its equivalents). All scripts are checked before any runs, so a mod never half-runs because a later script is missing. An empty string is a supplied script with an empty body
 - **An entry that throws is a load error** (the mod entry error), whether the throw is a script's top level, a module body, or a module whose exports could not be read. A typed failure (an execution limit, a refused import, CommonJS) keeps its own type
 
+- **A top-level `var` that assigns over a host binding is a load error.** Every top-level binding is read-only, and a classic script runs in sloppy mode, where such an assignment would be dropped without a word and the mod would fail later, far from the cause. A declarator counts when it sits outside every function body (inside a block or a `for` head included) and carries an initializer or heads a `for`-`in`/`of` loop; the error names the binding. `function`, `let`, and `const` over a binding root were already refused by the engines. Every runtime refuses it from the scan, before the entry runs, with the same message, so a declarator in code that never runs is refused everywhere.
+- **A classic entry runs as a sloppy-mode script**, in every runtime, as a browser runs a classic script, and so does host code run through `execute`: an implicit global assignment creates the global, `this` in a plain function call is the global object, and `with`, legacy octal literals, and duplicate parameter names are allowed. A module entry is strict, as every ES module is. `spec/script-mode-tests.json` pins it.
+
 A host that would rather boot with one broken mod than not boot at all sets the **entry error policy** to `report`. The mod then loads anyway, without whatever its entry did not run; the failure is recorded on the mod instance's diagnostics (`missing-entry-script` or `entry-failed`, severity `error`) instead of thrown. Under either policy every load-time diagnostic also reaches the host's mod diagnostic callback, so the failure is observable even when it is not fatal. Cancellation is the host's own decision and always propagates. The behavior is held to `spec/mod-load-tests.json` by every runtime.
+
+Once the entry has run, the mod instance lists the names it registered in its own export namespace, in registration order, as its read-only **exports** (names only). A mod with no entry, or one whose entry script was missing, lists none; one whose entry threw under the `report` policy lists what it registered before the throw.
+
+#### Export references
+
+A fill names exports of its own mod in three places: a fragment fill's `handlers[].handler` (or the deprecated `events[].handler`, when `handlers` is absent), a hook fill's `handler`, and a command fill's `handler`. The deprecated `fragments[]` surface carries the same handler lists. A role fill's `fns` are not checked: they may name a registered global function as well as an export, and the runtime never calls them.
+
+A host opts into checking these at load with the **export reference policy**, applied once the entry has fully run (it is skipped when an entry script was missing or the entry threw):
+
+- **`throw`**: a reference to an export the entry never registered refuses the mod with the mod entry error, naming the mod and each missing export
+- **`report`**: each dangling reference is a `missing-export` diagnostic (severity `error`) naming the mod, the slot, the export, and the fill field (`handlers`, `events`, or `handler`; plus the fragment for a handler), and the mod loads
+
+References are checked in a fixed order: fragment handlers in fragment order, then hook fills, then command fills; each reference is its own diagnostic. Left unset, nothing is checked and a dangling reference fails every later call with a generic export-not-found error; the runtime raises `unchecked-export-ref` on its [deprecation channel](./deprecations.md) the first time it sees one. A runtime whose mods all resolve never raises it.
+
+| Runtime | Option | Exports |
+|---------|--------|---------|
+| `@xriptjs/runtime`, `@xriptjs/runtime-node` | `exportRefs: "throw" \| "report"` | `ModInstance.exports: readonly string[]` |
+| `xript-runtime` (Rust) | `RuntimeOptions::export_refs: Option<ExportRefPolicy>` | `ModInstance::exports() -> &[String]` |
+| `Xript.Runtime` (C#) | `RuntimeOptions.ExportRefs : ExportRefPolicy?` | `ModInstance.Exports : IReadOnlyList<string>` |
+
+#### Duplicate declarations
+
+A classic entry script that declares the same top-level function twice loads, and the later declaration answers every call, including calls written above it. Each such name raises one `duplicate-declaration` diagnostic (severity `warning`) naming the script, the function, and the 1-based line of every declaration. It never refuses a load. A declaration nested in a function or a block does not count, nor does a named function expression. Module entries already reject a duplicate as a syntax error and are not scanned.
+
+The engines expose no syntax tree, so every runtime finds top-level declarations with the same light scanner: it skips strings, template literals (tracking their substitutions), comments, and regex literals, tracks bracket nesting, and tells a function body from a block by what precedes its brace. The scan runs on each entry script before it runs, after the CommonJS check. `spec/mod-load-tests.json` pins it, including minified one-line entries and declarations hidden in literals.
 
 ## Fills
 

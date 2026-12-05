@@ -488,6 +488,26 @@ describe("generateTypes", () => {
 		assert.ok(result.includes("function unmount(fragmentId: string"));
 	});
 
+	it("types every fragment lifecycle handler as (bindings, fragment)", () => {
+		const manifest = {
+			xript: "0.3",
+			name: "lifecycles",
+			slots: [
+				{ id: "sidebar.left", accepts: ["text/html"] },
+			],
+		};
+		const result = generateTypes(manifest);
+		for (const lifecycle of ["mount", "unmount", "update", "suspend", "resume"]) {
+			assert.ok(
+				result.includes(`function ${lifecycle}(fragmentId: string, handler: (bindings: Record<string, unknown> | undefined, fragment: XriptFragmentProxy) => void): void;`),
+				lifecycle,
+			);
+		}
+		const ambient = generateTypes(manifest, { ambient: true });
+		assert.ok(ambient.includes("mount(fragmentId: string, handler: (bindings: Record<string, unknown> | undefined, fragment:"), "ambient");
+		assert.ok(!ambient.includes("handler: (fragment:"), "ambient output keeps no one-argument handler");
+	});
+
 	it("generates XriptFragmentProxy interface when slots exist", () => {
 		const manifest = {
 			xript: "0.3",

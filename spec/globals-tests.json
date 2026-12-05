@@ -1,0 +1,81 @@
+{
+  "description": "Conformance corpus for the globals a sandbox promises. Every runtime builds a runtime from `manifest`, supplies its one binding, grants nothing, and checks the global object against the lists here and the cases below, in every execution mode it offers. See `bindings.md`, Built-in Globals.",
+  "notes": [
+    "Supply `probe.ping` as a function returning \"pong\". Read the global object's own property names with `Object.getOwnPropertyNames(globalThis)`.",
+    "`present`: every name is an own property of the global object. These are the ECMAScript standard built-ins every supported engine provides (shared memory aside: `SharedArrayBuffer` is engine-dependent with `Atomics`, as `security.md` has it), `queueMicrotask`, and xript's own globals (`console`, `hooks`, `events`, `xript`, the two error classes, and each top-level binding, here `probe`).",
+    "`absent`: no name is an own property of the global object, and `typeof name` is \"undefined\". These are host-flavored globals no sandbox provides (a mod gets time, timers, I/O, and modules from the host through bindings), plus the constructors that would compile a string.",
+    "`engineDependent`: newer or engine-specific language built-ins that one engine has and another lacks. Each may be present or absent; a mod feature-tests before using one. Every own property of the global object must appear in `present` or `engineDependent`, so a global that is neither fails the corpus until it is decided.",
+    "`cases`: `script` runs through the runtime's synchronous `execute`, and the result equals `expected`.",
+    "`asyncCases`: `body` runs through the runtime's async entry point (`executeAsync`, `execute_async`) as an async function body, and the result equals `expected`. A runtime without an async entry point runs `(async function () {` + body + `})()` through `execute` and reads the settled value.",
+    "`eval` and `Function` stay on the global object as functions that throw a `TypeError` when called, the way the JavaScript runtime has always locked them. Nothing reached from a global compiles a string: the escape corpus (`escape-tests.json`) holds every constructor chain to that, and the sweep case here holds every global function to it.",
+    "`queueMicrotask(callback)` enqueues a microtask on the engine's own job queue, in order with promise reactions. A callback that is not a function is refused with a `TypeError` and nothing is queued. The callback is called with no arguments and an `undefined` receiver. A callback that throws neither fails the code that queued it nor stops the microtasks queued after it."
+  ],
+  "manifest": {
+    "xript": "0.10",
+    "name": "globals-probe",
+    "bindings": {
+      "probe": {
+        "description": "A namespace binding, to show a binding root is a global.",
+        "members": {
+          "ping": { "description": "Returns \"pong\"." }
+        }
+      }
+    }
+  },
+  "present": [
+    "AggregateError", "Array", "ArrayBuffer", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "DataView", "Date",
+    "Error", "EvalError", "Float32Array", "Float64Array", "Function", "Infinity", "Int16Array", "Int32Array", "Int8Array",
+    "JSON", "Map", "Math", "NaN", "Number", "Object", "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp",
+    "Set", "String", "Symbol", "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
+    "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakSet", "decodeURI", "decodeURIComponent", "encodeURI",
+    "encodeURIComponent", "escape", "eval", "globalThis", "isFinite", "isNaN", "parseFloat", "parseInt", "undefined", "unescape",
+    "queueMicrotask",
+    "console", "hooks", "events", "xript", "BindingError", "CapabilityDeniedError", "probe"
+  ],
+  "absent": [
+    "performance", "DOMException", "require", "module", "exports", "process", "global", "Buffer", "__dirname", "__filename",
+    "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate", "structuredClone",
+    "fetch", "XMLHttpRequest", "WebSocket", "WebAssembly", "window", "self", "document", "navigator", "location",
+    "importScripts", "postMessage", "atob", "btoa", "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "crypto",
+    "AbortController", "EventTarget", "Event", "Blob", "Worker", "MessageChannel", "Deno", "Bun", "print", "std", "os",
+    "scriptArgs", "gc", "ShadowRealm", "Generator", "GeneratorFunction", "AsyncFunction", "AsyncGeneratorFunction"
+  ],
+  "engineDependent": [
+    "SharedArrayBuffer", "Atomics", "WeakRef", "FinalizationRegistry", "Iterator", "Float16Array", "Intl", "Temporal", "DisposableStack",
+    "AsyncDisposableStack", "SuppressedError", "AsyncIterator", "InternalError", "TypedArray", "toString"
+  ],
+  "cases": [
+    { "name": "a binding root is a global", "script": "probe.ping()", "expected": "pong" },
+    { "name": "eval is a function", "script": "typeof eval", "expected": "function" },
+    { "name": "calling eval throws a TypeError", "script": "try { eval('1 + 1'); 'evaluated'; } catch (e) { e.name; }", "expected": "TypeError" },
+    { "name": "indirect eval throws a TypeError", "script": "try { (0, eval)('1 + 1'); 'evaluated'; } catch (e) { e.name; }", "expected": "TypeError" },
+    { "name": "Function is a function", "script": "typeof Function", "expected": "function" },
+    { "name": "calling Function throws a TypeError", "script": "[function () { return Function('return 1'); }, function () { return new Function('return 1'); }].map(function (attempt) { try { attempt(); return 'compiled'; } catch (e) { return e.name; } })", "expected": ["TypeError", "TypeError"] },
+    {
+      "name": "no global function compiles a string",
+      "script": "Object.getOwnPropertyNames(globalThis).filter(function (n) { var g; try { g = globalThis[n]; } catch (e) { return false; } if (typeof g !== 'function') return false; var hit = false; [function () { return g('return 1'); }, function () { return new g('return 1'); }].forEach(function (attempt) { try { var r = attempt(); if (typeof r === 'function' && String(r).indexOf('return 1') >= 0) hit = true; } catch (e) {} }); return hit; })",
+      "expected": []
+    },
+    { "name": "queueMicrotask is a function", "script": "typeof queueMicrotask", "expected": "function" },
+    { "name": "queueMicrotask refuses a callback that is not a function", "script": "[1, 'globalThis.leaked = 1', null, undefined, {}].map(function (v) { try { queueMicrotask(v); return 'accepted'; } catch (e) { return e.name; } }).concat([typeof globalThis.leaked])", "expected": ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "undefined"] },
+    { "name": "queueMicrotask with no callback throws a TypeError", "script": "try { queueMicrotask(); 'accepted'; } catch (e) { e.name; }", "expected": "TypeError" },
+    { "name": "queueMicrotask returns undefined and does not call back synchronously", "script": "var ran = false; var out = queueMicrotask(function () { ran = true; }); [typeof out, ran]", "expected": ["undefined", false] }
+  ],
+  "asyncCases": [
+    {
+      "name": "microtasks run after the synchronous code, in order with promise reactions",
+      "body": "var log = []; queueMicrotask(function () { log.push('a'); }); Promise.resolve().then(function () { log.push('b'); }); queueMicrotask(function () { log.push('c'); }); log.push('sync'); await new Promise(function (resolve) { queueMicrotask(resolve); }); return log.join(',');",
+      "expected": "sync,a,b,c"
+    },
+    {
+      "name": "the callback gets no arguments and an undefined receiver",
+      "body": "var seen; queueMicrotask(function () { 'use strict'; seen = [arguments.length, this === undefined]; }); await new Promise(function (resolve) { queueMicrotask(resolve); }); return seen;",
+      "expected": [0, true]
+    },
+    {
+      "name": "a callback that throws neither fails the script nor stops later microtasks",
+      "body": "var log = []; queueMicrotask(function () { throw new Error('boom'); }); queueMicrotask(function () { log.push('after'); }); await new Promise(function (resolve) { queueMicrotask(resolve); }); return log.join(',');",
+      "expected": "after"
+    }
+  ]
+}

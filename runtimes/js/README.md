@@ -91,6 +91,8 @@ Creates a sandboxed runtime from a manifest object and host binding implementati
 - `hostBindings`: object mapping binding names to host functions
 - `capabilities`: array of capability names to grant
 - `console`: `{ log, warn, error }` for script console output
+- `onHookError`: called once for each hook handler, hook fill, `events` subscriber, or fragment lifecycle handler that threw, with `{ kind, id, phase, mod, name, message, stack }`. Results are unchanged by it
+- `onUnhandledRejection`: accepted but never called. The QuickJS-WASM build this package runs on does not expose the engine's promise rejection tracker, so the runtime cannot tell a handled rejection from an unhandled one; setting the option warns once at creation through `console`. `@xriptjs/runtime-node`, `xript-runtime`, and `Xript.Runtime` support it
 
 ### `runtime.execute(code): ExecutionResult`
 
@@ -98,7 +100,15 @@ Executes JavaScript code in the sandbox. Returns `{ value, duration_ms }`. A scr
 
 ### `runtime.fireHook(name, options?): unknown[]`
 
-Fires a hook by name, calling all registered handlers. Returns an array of handler return values.
+Fires a hook by name, calling all registered handlers. Returns an array of handler return values. A handler that throws, or that returns a promise, contributes `undefined`; `onHookError` hears why.
+
+### `runtime.fireHookAsync(name, options?): Promise<unknown[]>`
+
+Fires a hook as `fireHook` does, then awaits each handler's promise before reading it. A promise that rejects contributes `undefined`.
+
+### `runtime.emit(id, payload?): unknown[]` and `runtime.emitAsync(id, payload?): Promise<unknown[]>`
+
+Emits an event to its `events` subscribers and returns their results in order. As with hooks, a subscriber that returns a promise contributes `undefined` to `emit` and `onHookError` hears an `AsyncHandlerError`; `emitAsync` awaits each promise before reading it.
 
 ### `runtime.dispose()`
 

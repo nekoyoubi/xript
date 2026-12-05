@@ -20,27 +20,131 @@ use rquickjs::function::{Rest, This};
 use rquickjs::{qjs, Array, Atom, Ctx, Function, IntoAtom, JsLifetime, Object, Value};
 
 use crate::error::{Result, XriptError};
-use crate::sandbox::{drain_jobs, export_outcome, CallFlags, HookArgs, OrderedResult, TaggedResult};
+use crate::sandbox::{drain_jobs, export_outcome, CallFlags, HookArgs, OrderedResult, Settled, TaggedResult};
+
+/// `internals.queueFence(mark)`: queues `mark` as a promise job, behind every
+/// job already queued and ahead of any queued after.
+///
+/// `internals.watchSettle(promise, wake)`: calls `wake` once a native promise
+/// settles, through the `then` captured at install. The promise's
+/// `constructor` is shadowed with `undefined` for the call, so the species
+/// lookup `then` makes reads nothing a script planted; a promise that refuses
+/// the shadow is left unwatched.
+const QUEUE_FENCE: &str = r#"
+    var then = Promise.prototype.then;
+    var settled = Promise.resolve();
+    var unspecies = objectCreate(null);
+    unspecies.value = undefined;
+    unspecies.writable = true;
+    unspecies.configurable = true;
+    put(internals, 'queueFence', function (mark) { reflectApply(then, settled, [mark]); });
+    put(internals, 'watchSettle', function (promise, wake) {
+        try {
+            defineProperty(promise, 'constructor', unspecies);
+        } catch (e) {
+            return false;
+        }
+        try {
+            reflectApply(then, promise, [wake, wake]);
+        } finally {
+            delete promise.constructor;
+        }
+        return true;
+    });
+"#;
+
+/// Before a handler of a fire started from script runs as another mod,
+/// queues a job that marks the frame in force as mixed, so the jobs that
+/// handler queues, which share the queue with that frame's own, are credited
+/// to no mod rather than to the mod that started the fire.
+pub(crate) fn fence_foreign_handler(ctx: &Ctx<'_>, caller: &crate::caller_context::CallerContext, handler: &Option<String>) {
+    let Some((lane, frame)) = caller.foreign_handler_fence(handler) else {
+        return;
+    };
+    let marker = caller.clone();
+    let Ok(mark) = Function::new(ctx.clone(), move || marker.mark_mixed(lane, frame)) else {
+        return;
+    };
+    if let Ok(queue) = crate::internals::get::<Function>(ctx, "queueFence") {
+        let _ = queue.call::<_, ()>((mark,));
+    }
+}
 
 const SOURCE: &str = r#"(function (resultOf) {
     var reflectApply = Reflect.apply;
     var toText = String;
-    function message(e) {
-        return (e && e.message) ? e.message : toText(e);
+    var protoOf = Object.getPrototypeOf;
+    var ownDescriptor = Object.getOwnPropertyDescriptor;
+    var reflectGet = Reflect.get;
+    var sharedProtos = [Object.prototype, Array.prototype, protoOf(function () {})];
+    var builtinText = [Object.prototype.toString, Array.prototype.toString, sharedProtos[2].toString];
+    var builtinJoin = Array.prototype.join;
+    var builtinValue = Object.prototype.valueOf;
+    var toPrimitiveKey = Symbol.toPrimitive;
+    var toStringTagKey = Symbol.toStringTag;
+    function isShared(target) {
+        return target === sharedProtos[0] || target === sharedProtos[1] || target === sharedProtos[2];
     }
-    async function settle(pending) {
+    function field(e, key) {
+        for (var target = e; target !== null && !isShared(target); target = protoOf(target)) {
+            if (ownDescriptor(target, key) !== undefined) return reflectGet(target, key, e);
+        }
+        return undefined;
+    }
+    function dataOf(target, key) {
+        var descriptor = ownDescriptor(target, key);
+        return descriptor !== undefined && ownDescriptor(descriptor, 'value') !== undefined ? descriptor.value : undefined;
+    }
+    function conversionsIntact() {
+        for (var i = 0; i < sharedProtos.length; i++) {
+            var proto = sharedProtos[i];
+            if (ownDescriptor(proto, toPrimitiveKey) !== undefined || ownDescriptor(proto, toStringTagKey) !== undefined) return false;
+            if (dataOf(proto, 'toString') !== builtinText[i]) return false;
+        }
+        return dataOf(sharedProtos[1], 'join') === builtinJoin && dataOf(sharedProtos[0], 'valueOf') === builtinValue;
+    }
+    function message(e) {
+        if (e === null || (typeof e !== 'object' && typeof e !== 'function')) return toText(e);
+        var text = field(e, 'message');
+        if (text) return text;
+        return conversionsIntact() ? toText(e) : '[object Object]';
+    }
+    var PromiseCtor = Promise;
+    var defineProperty = Object.defineProperty;
+    var objectCreate = Object.create;
+    var shadow = objectCreate(null);
+    shadow.value = PromiseCtor;
+    shadow.writable = true;
+    shadow.configurable = true;
+    function shadowConstructor(pending) {
         try {
-            return { __xript_ok: resultOf(await pending) };
+            defineProperty(pending, 'constructor', shadow);
+            return true;
         } catch (e) {
-            return { __xript_err: message(e) };
+            return false;
         }
     }
-    function adopt(value, then) {
-        return settle({ then: function (resolve, reject) { return reflectApply(then, value, [resolve, reject]); } });
+    async function settle(pending, keep) {
+        var shadowed = shadowConstructor(pending);
+        try {
+            var awaited;
+            try {
+                awaited = await pending;
+            } finally {
+                if (shadowed) delete pending.constructor;
+            }
+            return { __proto__: null, __xript_ok: resultOf(awaited) };
+        } catch (e) {
+            if (keep) keep(e);
+            return { __proto__: null, __xript_err: message(e) };
+        }
+    }
+    function adopt(value, then, keep) {
+        return settle({ __proto__: null, then: function (resolve, reject) { return reflectApply(then, value, [resolve, reject]); } }, keep);
     }
     async function settleLater(value) {
         await undefined;
-        return { __xript_ok: resultOf(value) };
+        return { __proto__: null, __xript_ok: resultOf(value) };
     }
     return [message, settle, adopt, settleLater];
 })"#;
@@ -126,7 +230,7 @@ impl<'js> Dispatch<'js> {
     /// installed and before any mod code runs.
     pub(crate) fn install(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         let result_of: Function = crate::internals::get(ctx, crate::marshal::RESULT_HELPER)?;
-        let factory: Function = ctx.eval(SOURCE)?;
+        let factory: Function = crate::bytecode::eval_internal(ctx, SOURCE)?;
         let parts: Array = factory.call((result_of.clone(),))?;
         let dispatch = Dispatch {
             result_of,
@@ -138,6 +242,7 @@ impl<'js> Dispatch<'js> {
             internals: crate::internals::of(ctx)?,
         };
         let _ = ctx.store_userdata(dispatch);
+        crate::internals::run::<_, ()>(ctx, "", QUEUE_FENCE, ())?;
         Ok(())
     }
 
@@ -168,7 +273,7 @@ fn truthy(ctx: &Ctx<'_>, value: &Value<'_>) -> bool {
     unsafe { qjs::JS_ToBool(ctx.as_raw().as_ptr(), value.as_raw()) == 1 }
 }
 
-fn jobs_pending(ctx: &Ctx<'_>) -> bool {
+pub(crate) fn jobs_pending(ctx: &Ctx<'_>) -> bool {
     // SAFETY: the context is live, and so is the runtime it belongs to.
     unsafe { qjs::JS_IsJobPending(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
 }
@@ -245,8 +350,10 @@ pub(crate) async fn invoke_export<'js>(
     name: &str,
     owner: Option<&str>,
     args: &[serde_json::Value],
+    keep: Option<&Function<'js>>,
 ) -> Result<serde_json::Value> {
     let dispatch = Dispatch::of(ctx)?;
+    let keeper = keep.map(|keep| keep.clone().into_value()).unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let function = match lookup_export(ctx, &dispatch.internals, &dispatch.names, name, owner) {
         Ok(Some(function)) => function,
         Ok(None) => {
@@ -270,32 +377,32 @@ pub(crate) async fn invoke_export<'js>(
     };
     let returned = match function.call::<_, Value>((This(Value::new_null(ctx.clone())), Rest(list))) {
         Ok(returned) => returned,
-        Err(rquickjs::Error::Exception) => return failed(ctx, flags, &dispatch, name, ctx.catch()),
+        Err(rquickjs::Error::Exception) => return failed(ctx, flags, &dispatch, name, ctx.catch(), keep),
         Err(other) => return Err(engine(other)),
     };
 
     if let Some(object) = returned.as_object() {
         if returned.is_promise() {
-            let pending = dispatch.settle.call::<_, Value>((returned,)).map_err(engine)?;
-            return export_outcome(name, flags.settle(ctx, pending).await?);
+            let pending = dispatch.settle.call::<_, Value>((returned, keeper)).map_err(engine)?;
+            return export_outcome(name, flags.settle_at(ctx, pending, Some(crate::notice::Site::Export(name))).await?);
         }
-        let then = match object.get::<_, Value>(dispatch.names.then.clone()) {
+        let then = match crate::marshal::unshared_get(ctx, object, &dispatch.names.then) {
             Ok(then) => then,
-            Err(rquickjs::Error::Exception) => return failed(ctx, flags, &dispatch, name, ctx.catch()),
+            Err(rquickjs::Error::Exception) => return failed(ctx, flags, &dispatch, name, ctx.catch(), keep),
             Err(other) => return Err(engine(other)),
         };
         if let Some(then) = then.into_function() {
-            let pending = dispatch.adopt.call::<_, Value>((returned, then)).map_err(engine)?;
-            return export_outcome(name, flags.settle(ctx, pending).await?);
+            let pending = dispatch.adopt.call::<_, Value>((returned, then, keeper)).map_err(engine)?;
+            return export_outcome(name, flags.settle_at(ctx, pending, Some(crate::notice::Site::Export(name))).await?);
         }
     }
 
     if jobs_pending(ctx) {
         let pending = dispatch.settle_later.call::<_, Value>((returned,)).map_err(engine)?;
-        return export_outcome(name, flags.settle(ctx, pending).await?);
+        return export_outcome(name, flags.settle_at(ctx, pending, Some(crate::notice::Site::Export(name))).await?);
     }
     let value = dispatch.result(returned).map_err(|_| flags.thrown(ctx))?;
-    match crate::marshal::try_field_to_json(ctx, &value, &dispatch.names.ok, 1) {
+    match crate::marshal::try_field_to_json(ctx, &value, &dispatch.names.ok, 1, Some(crate::notice::Site::Export(name))) {
         Ok(json) => Ok(json.unwrap_or(serde_json::Value::Null)),
         Err(error) => Err(flags.unread(ctx, error)),
     }
@@ -319,16 +426,22 @@ fn failed<'js>(
     dispatch: &Dispatch<'js>,
     name: &str,
     caught: Value<'js>,
+    keep: Option<&Function<'js>>,
 ) -> Result<serde_json::Value> {
     if uncatchable(&caught) {
         return Err(flags.caught(ctx, &caught));
+    }
+    if let Some(keep) = keep
+        && keep.call::<_, ()>((caught.clone(),)).is_err()
+    {
+        return Err(after_throw(ctx, flags));
     }
     let message = match dispatch.message.call::<_, Value>((caught,)) {
         Ok(message) => message,
         Err(_) => return Err(after_throw(ctx, flags)),
     };
     drain_jobs(ctx);
-    match crate::marshal::try_field_to_json(ctx, &message, &dispatch.names.err, 1) {
+    match crate::marshal::try_field_to_json(ctx, &message, &dispatch.names.err, 1, None) {
         Ok(Some(serde_json::Value::String(message))) => Err(XriptError::Invoke {
             export: name.to_string(),
             message,
@@ -381,11 +494,82 @@ struct Collected<'js> {
     value: Value<'js>,
 }
 
+/// Where a fire reports the failures it swallows: the host's sink, what kind
+/// of handler failed, and the hook (or event) and phase the reports name.
+pub(crate) struct FireReport<'a> {
+    pub(crate) sink: Option<&'a crate::hook_error::HookErrorSink>,
+    pub(crate) kind: crate::hook_error::HookErrorKind,
+    pub(crate) hook: &'a str,
+    pub(crate) phase: Option<&'a str>,
+}
+
+impl FireReport<'_> {
+    /// Reports `thrown` as a failure of the handler `mod_id` registered, read
+    /// as that mod. Without a sink the value is never read.
+    fn thrown<'js>(&self, ctx: &Ctx<'js>, caller: &crate::caller_context::CallerContext, mod_id: &str, thrown: Value<'js>) {
+        let Some(sink) = self.sink else {
+            return;
+        };
+        let mod_id = (!mod_id.is_empty()).then(|| mod_id.to_string());
+        let (name, message, stack) = {
+            let _caller = caller.enter(mod_id.clone());
+            crate::hook_error::describe(ctx, thrown)
+        };
+        self.send(sink, mod_id, name, message, stack);
+    }
+
+    /// Reports a handler whose promise a sync runtime's job queue could not
+    /// settle.
+    fn never_settled(&self, mod_id: &str) {
+        let Some(sink) = self.sink else {
+            return;
+        };
+        let message = match self.kind {
+            crate::hook_error::HookErrorKind::Event => format!(
+                "a subscriber to event \"{}\" returned a promise that is still pending once the job queue has run, so its result reads as undefined",
+                self.hook
+            ),
+            _ => format!(
+                "a handler for hook \"{}\" returned a promise that never settled: it awaited something that never resolves, and no pending jobs remain, so its result reads as undefined",
+                self.hook
+            ),
+        };
+        let mod_id = (!mod_id.is_empty()).then(|| mod_id.to_string());
+        self.send(sink, mod_id, crate::hook_error::ASYNC_HANDLER_ERROR.to_string(), message, None);
+    }
+
+    fn send(
+        &self,
+        sink: &crate::hook_error::HookErrorSink,
+        mod_id: Option<String>,
+        name: String,
+        message: String,
+        stack: Option<String>,
+    ) {
+        crate::hook_error::send(
+            Some(sink),
+            &crate::hook_error::HookError {
+                kind: self.kind,
+                id: self.hook.to_string(),
+                phase: self.phase.map(str::to_string),
+                mod_id,
+                name,
+                message,
+                stack,
+            },
+        );
+    }
+}
+
 /// Runs every handler `internals[registry][id]` holds (only those of
 /// `phase`, when given) in registration order, each as the mod that
 /// registered it, and returns their results. Mirrors an async-mode runtime's
 /// dispatch loop: a handler that throws yields `undefined`, and a handler
-/// registered during the fire runs in it.
+/// registered during the fire runs in it. Once every handler has run, each
+/// result that is a promise is settled before it is read: a promise that
+/// rejects, or one a sync runtime's job queue cannot settle, yields
+/// `undefined`. Every failure swallowed this way goes to `report`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fire_hooks<'js>(
     ctx: &Ctx<'js>,
     flags: &CallFlags,
@@ -394,6 +578,7 @@ pub(crate) async fn fire_hooks<'js>(
     id: &str,
     phase: Option<&str>,
     args: &HookArgs,
+    report: &FireReport<'_>,
 ) -> Result<Vec<OrderedResult>> {
     let dispatch = Dispatch::of(ctx)?;
     let spread = spread_args(ctx, args).map_err(XriptError::Script)?;
@@ -445,23 +630,52 @@ pub(crate) async fn fire_hooks<'js>(
             false => None,
         }
         .unwrap_or_else(|| Value::new_int(ctx.clone(), (index - 1) as i32));
-        let value = call_as(ctx, flags, caller, &dispatch, &mod_id, handler, &spread)?;
+        let value = call_as(ctx, flags, caller, &dispatch, &mod_id, handler, &spread, report)?;
         collected.push(Collected { mod_id, seq, value });
     }
 
     drain_jobs(ctx);
+    for item in collected.iter_mut() {
+        let Some(promise) = item.value.as_promise().cloned() else {
+            continue;
+        };
+        let owner = item.mod_id.as_string().and_then(|text| text.to_string().ok()).unwrap_or_default();
+        item.value = match flags.settle_promise(ctx, promise).await? {
+            Settled::Fulfilled(value) => match dispatch.result(value) {
+                Ok(value) => value,
+                Err(_) => {
+                    let caught = ctx.catch();
+                    if uncatchable(&caught) {
+                        return Err(flags.caught(ctx, &caught));
+                    }
+                    report.thrown(ctx, caller, &owner, caught);
+                    Value::new_undefined(ctx.clone())
+                }
+            },
+            Settled::Rejected(reason) => {
+                report.thrown(ctx, caller, &owner, reason);
+                Value::new_undefined(ctx.clone())
+            }
+            Settled::Pending => {
+                report.never_settled(&owner);
+                Value::new_undefined(ctx.clone())
+            }
+        };
+    }
     let mut counters: Vec<(String, u32)> = Vec::new();
     let mut out = Vec::with_capacity(collected.len());
     for Collected { mod_id, seq, value } in collected {
         let read = |value: &Value<'js>, key: &Atom<'js>| {
-            crate::marshal::try_field_to_json(ctx, value, key, 2).map_err(|error| flags.unread(ctx, error))
+            crate::marshal::try_field_to_json(ctx, value, key, 2, None).map_err(|error| flags.unread(ctx, error))
         };
         let mod_id = match read(&mod_id, &names.mod_id)? {
             Some(serde_json::Value::String(text)) => text,
             _ => String::new(),
         };
         let seq = read(&seq, &names.seq)?.and_then(|seq| seq.as_u64());
-        let value = read(&value, &names.value)?.unwrap_or(serde_json::Value::Null);
+        let value = crate::marshal::try_field_to_json(ctx, &value, &names.value, 2, Some(crate::notice::Site::Hook(id)))
+            .map_err(|error| flags.unread(ctx, error))?
+            .unwrap_or(serde_json::Value::Null);
         let index = next_index(&mut counters, &mod_id);
         out.push(OrderedResult {
             seq,
@@ -487,7 +701,9 @@ fn next_index(counters: &mut Vec<(String, u32)>, mod_id: &str) -> u32 {
 
 /// Calls one handler as the mod that registered it, with the dispatch
 /// loop's `try`: a handler that throws, or a mod id
-/// or handler of the wrong type, yields `undefined`.
+/// or handler of the wrong type, yields `undefined`. A throw is reported,
+/// read while the mod is still the caller.
+#[allow(clippy::too_many_arguments)]
 fn call_as<'js>(
     ctx: &Ctx<'js>,
     flags: &CallFlags,
@@ -496,6 +712,7 @@ fn call_as<'js>(
     mod_id: &Value<'js>,
     handler: Value<'js>,
     spread: &[Value<'js>],
+    report: &FireReport<'_>,
 ) -> Result<Value<'js>> {
     let undefined = || Value::new_undefined(ctx.clone());
     let (Some(mod_id), Some(handler)) = (mod_id.as_string(), handler.into_function()) else {
@@ -504,17 +721,25 @@ fn call_as<'js>(
     let Ok(mod_id) = mod_id.to_string() else {
         return Ok(undefined());
     };
-    let outcome = {
-        let _caller = caller.enter((!mod_id.is_empty()).then_some(mod_id));
-        handler.call::<_, Value>((This(Value::new_null(ctx.clone())), Rest(spread.to_vec())))
+    let (outcome, caught) = {
+        let handler_mod = (!mod_id.is_empty()).then(|| mod_id.clone());
+        fence_foreign_handler(ctx, caller, &handler_mod);
+        let _caller = caller.enter(handler_mod);
+        let outcome = handler.call::<_, Value>((This(Value::new_null(ctx.clone())), Rest(spread.to_vec())));
+        let caught = matches!(outcome, Err(rquickjs::Error::Exception)).then(|| ctx.catch());
+        if caller.leaving_host_handler() && !caught.as_ref().is_some_and(uncatchable) {
+            drain_jobs(ctx);
+        }
+        (outcome, caught)
     };
     let returned = match outcome {
         Ok(returned) => returned,
         Err(rquickjs::Error::Exception) => {
-            let caught = ctx.catch();
+            let caught = caught.unwrap_or_else(|| ctx.catch());
             if uncatchable(&caught) {
                 return Err(flags.caught(ctx, &caught));
             }
+            report.thrown(ctx, caller, &mod_id, caught);
             return Ok(undefined());
         }
         Err(_) => return Ok(undefined()),
@@ -526,6 +751,7 @@ fn call_as<'js>(
             if uncatchable(&caught) {
                 return Err(flags.caught(ctx, &caught));
             }
+            report.thrown(ctx, caller, &mod_id, caught);
             Ok(undefined())
         }
     }
@@ -545,15 +771,36 @@ fn bus_method<'js>(ctx: &Ctx<'js>, flags: &CallFlags, method: &Atom<'js>) -> Res
     Ok((api, function))
 }
 
+/// What a promise has settled to now, after the job queue has run. An emit
+/// returns while a subscriber still waits on something the host settles later.
+fn settled_now<'js>(ctx: &Ctx<'js>, promise: &rquickjs::Promise<'js>) -> Settled<'js> {
+    match promise.state() {
+        rquickjs::promise::PromiseState::Pending => Settled::Pending,
+        rquickjs::promise::PromiseState::Resolved => match promise.result::<Value>() {
+            Some(Ok(value)) => Settled::Fulfilled(value),
+            _ => Settled::Fulfilled(Value::new_undefined(ctx.clone())),
+        },
+        rquickjs::promise::PromiseState::Rejected => {
+            let _ = promise.result::<Value>();
+            Settled::Rejected(ctx.catch())
+        }
+    }
+}
+
 /// Each subscriber's result from a bus delivery's `[{ owner, value }]`,
 /// tagged by its mod, as `.map(function (r) { return { owner: r.owner, value:
 /// result(r.value) }; })` hands them over. A `value` the crossing
-/// omits reads as `missing`.
-fn bus_results<'js>(
+/// omits reads as `missing`. A subscriber's promise reads as what it settled
+/// to once the job queue has run; one that rejected, or is still pending,
+/// reads as `undefined` and is reported.
+async fn bus_results<'js>(
     ctx: &Ctx<'js>,
     flags: &CallFlags,
     delivered: Value<'js>,
     missing: &serde_json::Value,
+    event: Option<&str>,
+    caller: &crate::caller_context::CallerContext,
+    report: &FireReport<'_>,
 ) -> Result<Vec<TaggedResult>> {
     let dispatch = Dispatch::of(ctx)?;
     let names = &dispatch.names;
@@ -571,17 +818,46 @@ fn bus_results<'js>(
     }
 
     drain_jobs(ctx);
+    for (owner, value) in collected.iter_mut() {
+        let Some(promise) = value.as_promise().cloned() else {
+            continue;
+        };
+        let owner = owner.as_string().and_then(|text| text.to_string().ok()).unwrap_or_default();
+        *value = match settled_now(ctx, &promise) {
+            Settled::Fulfilled(settled) => match dispatch.result(settled) {
+                Ok(settled) => settled,
+                Err(_) => {
+                    let caught = ctx.catch();
+                    if uncatchable(&caught) {
+                        return Err(flags.caught(ctx, &caught));
+                    }
+                    report.thrown(ctx, caller, &owner, caught);
+                    Value::new_undefined(ctx.clone())
+                }
+            },
+            Settled::Rejected(reason) => {
+                report.thrown(ctx, caller, &owner, reason);
+                Value::new_undefined(ctx.clone())
+            }
+            Settled::Pending => {
+                report.never_settled(&owner);
+                Value::new_undefined(ctx.clone())
+            }
+        };
+    }
     let mut counters: Vec<(String, u32)> = Vec::new();
     let mut out = Vec::with_capacity(collected.len());
     for (owner, value) in collected {
         let read = |value: &Value<'js>, key: &Atom<'js>| {
-            crate::marshal::try_field_to_json(ctx, value, key, 2).map_err(|error| flags.unread(ctx, error))
+            crate::marshal::try_field_to_json(ctx, value, key, 2, None).map_err(|error| flags.unread(ctx, error))
         };
         let mod_id = match read(&owner, &names.owner)? {
             Some(serde_json::Value::String(text)) => text,
             _ => String::new(),
         };
-        let value = read(&value, &names.value)?.unwrap_or_else(|| missing.clone());
+        let value = crate::marshal::try_field_to_json(ctx, &value, &names.value, 2, event.map(crate::notice::Site::Event))
+            .map_err(|error| flags.unread(ctx, error))?
+            .unwrap_or_else(|| missing.clone());
         let index = next_index(&mut counters, &mod_id);
         out.push(TaggedResult { mod_id, index, value });
     }
@@ -591,12 +867,15 @@ fn bus_results<'js>(
 /// Emits `event` on the bus as the host and returns each subscriber's result
 /// tagged by its mod: `internals.bus.api.emit(token, event, args)`, its results
 /// read out as [`bus_results`] reads them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn emit<'js>(
     ctx: &Ctx<'js>,
     flags: &CallFlags,
     token: &str,
     event: &str,
     payload: &[serde_json::Value],
+    caller: &crate::caller_context::CallerContext,
+    report: &FireReport<'_>,
 ) -> Result<Vec<TaggedResult>> {
     let emit = Dispatch::of(ctx)?.names.emit.clone();
     let (api, deliver) = bus_method(ctx, flags, &emit)?;
@@ -604,7 +883,7 @@ pub(crate) async fn emit<'js>(
     let delivered: Value = deliver
         .call((This(api), token, event, args))
         .map_err(|_| flags.thrown(ctx))?;
-    bus_results(ctx, flags, delivered, &serde_json::Value::Null)
+    bus_results(ctx, flags, delivered, &serde_json::Value::Null, Some(event), caller, report).await
 }
 
 /// One step of a host emit walked a delivery at a time, on a runtime whose
@@ -656,21 +935,40 @@ pub(crate) async fn bus_finish<'js>(
     token: &str,
     session: i64,
     missing: &serde_json::Value,
+    caller: &crate::caller_context::CallerContext,
+    report: &FireReport<'_>,
 ) -> Result<Vec<TaggedResult>> {
     let finish = Dispatch::of(ctx)?.names.stepped.finish.clone();
     let (api, finish) = bus_method(ctx, flags, &finish)?;
     let delivered: Value = finish
         .call((This(api), token, session as f64))
         .map_err(|_| flags.thrown(ctx))?;
-    bus_results(ctx, flags, delivered, missing)
+    bus_results(ctx, flags, delivered, missing, None, caller, report).await
 }
 
 /// Evaluates `code` as a script and settles its completion value. On an
 /// async-mode runtime the jobs a throwing script queued still run before the
 /// call ends.
 pub(crate) async fn evaluate<'js>(ctx: &Ctx<'js>, flags: &CallFlags, code: &str) -> Result<serde_json::Value> {
-    match ctx.eval::<Value, _>(code) {
-        Ok(value) => flags.settle(ctx, value).await,
+    settle_evaluated(ctx, flags, crate::bytecode::eval_script::<Value>(ctx, code)).await
+}
+
+/// [`evaluate`] for a compiled script whose envelope was already checked.
+pub(crate) async fn evaluate_compiled<'js>(
+    ctx: &Ctx<'js>,
+    flags: &CallFlags,
+    payload: crate::bytecode::Payload<'_>,
+) -> Result<serde_json::Value> {
+    settle_evaluated(ctx, flags, payload.run(ctx)).await
+}
+
+async fn settle_evaluated<'js>(
+    ctx: &Ctx<'js>,
+    flags: &CallFlags,
+    evaluated: rquickjs::Result<Value<'js>>,
+) -> Result<serde_json::Value> {
+    match evaluated {
+        Ok(value) => flags.settle_at(ctx, value, Some(crate::notice::Site::Execute)).await,
         Err(_) => {
             if flags.yielding() {
                 drain_jobs(ctx);

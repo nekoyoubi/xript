@@ -36,7 +36,7 @@
 //!     Ok(serde_json::Value::Null)
 //! });
 //!
-//! let manifest = r#"{ "xript": "0.10", "name": "app", "bindings": { "note": { "description": "notes" } } }"#;
+//! let manifest = r#"{ "xript": "0.11", "name": "app", "bindings": { "note": { "description": "notes" } } }"#;
 //! let rt = create_local_runtime(manifest, RuntimeOptions::default(), local).unwrap();
 //! rt.execute("note('hello')").unwrap();
 //! assert_eq!(*log.borrow(), ["hello"]);

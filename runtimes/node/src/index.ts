@@ -17,7 +17,9 @@ import {
 	type AuditEvent,
 	type HardLimits,
 	missingBindingNames,
+	PROMISE_RESULT,
 } from "./sandbox.js";
+import { ASYNC_HANDLER_ERROR, asyncHandlerMessage, deliver, type HookErrorListener, type UnhandledRejectionListener } from "./hook-errors.js";
 import {
 	validateModManifest,
 	normalizeModFills,
@@ -43,14 +45,25 @@ import { BUILTIN_PROFILES } from "@xriptjs/sanitize";
 import {
 	MissingBindingsError, ManifestValidationError, CapabilityDeniedError, CommandInputError, ModuleUnsupportedError, AmbiguousExportError,
 	CancellationError, ModEntryError, MissingEntryScriptError, CommonJSDetectedError, ImportDeniedError,
-	LibraryUnavailableError, BindingError, ExecutionLimitError } from "./errors.js";
+	LibraryUnavailableError, BindingError, ExecutionLimitError, InvokeError } from "./errors.js";
 import {
 	suppliedSource,
+	modExportReferences,
+	missingExportDiagnostic,
+	missingExportsMessage,
+	uncheckedExportRefNotice,
+	duplicateDeclarationDiagnostic,
+	varOverBindingMessage,
+	varOverBuiltinMessage,
+	PROTECTED_BUILTINS,
 	type EntryErrorPolicy,
+	type ExportRefPolicy,
 	type ModDiagnostic,
 	type ModDiagnosticListener,
 } from "./mod-diagnostics.js";
 import { assertNoCommonJS } from "./module-support.js";
+import { tokenize, duplicateDeclarations, topLevelVarAssignments } from "./entry-scan.js";
+import type { CommandFill } from "./commands.js";
 import { resolveExtends, type ManifestLoader } from "./extends.js";
 import { resolveSlotContributions, type SlotContribution } from "./slots.js";
 import { resolveRole as resolveRoleImpl, resolveRoleAll as resolveRoleAllImpl, type RoleResolution } from "./roles.js";
@@ -72,7 +85,8 @@ export { AmbiguousExportError, BindingError, CallbackError, RetainError, Capabil
 export { ModManifestValidationError } from "./fragment.js";
 export { modEntryScripts, modEntryExports, modEntryFormat } from "./fragment.js";
 export { looksLikeMarkup } from "./mod-diagnostics.js";
-export type { EntryErrorPolicy, ModDiagnostic, ModDiagnosticCode, ModDiagnosticListener } from "./mod-diagnostics.js";
+export type { EntryErrorPolicy, ExportRefPolicy, ModDiagnostic, ModDiagnosticCode, ModDiagnosticListener } from "./mod-diagnostics.js";
+export type { HookError, HookErrorKind, HookErrorListener, UnhandledRejection, UnhandledRejectionListener } from "./hook-errors.js";
 export { FragmentFormatError, FragmentSanitizeError, createFragmentInstance, createModInstance, normalizeModFills, sanitizeSource, processTree, parseNodeRef, TREE_CONTRACT_VERSION, BUILTIN_PROFILES, DEFAULT_URI_SCHEMES, DEFAULT_URI_SCHEME_SET, PROHIBITED_URI_SCHEMES, URI_SCHEME_NAME_PATTERN } from "./fragment.js";
 export { treeToHtml, treeToJsml } from "@xriptjs/sanitize";
 export { finalizeOps } from "./ops.js";
@@ -232,6 +246,18 @@ export interface RuntimeOptions {
 	 */
 	budgetHandlers?: boolean;
 	/**
+	 * Runs every promise continuation under a budget. The sandbox keeps a job queue of its own,
+	 * run inside the timeout at the end of every call and, under a fresh budget, whenever an
+	 * async binding settles or the host reacts to a sandbox promise; a continuation that never
+	 * stops ends with the execution-limit error, and a fire the host starts runs each handler's
+	 * jobs before the next handler. Off by default: continuations run on the host's own
+	 * microtask queue, outside any budget, so one that never stops blocks the host. With it on,
+	 * a continuation stopped while `async_hooks` are active in the process (an APM agent, the
+	 * `node:test` runner) aborts the process: Node cannot repair its async hook stack after the
+	 * stop. See `spec/execution.md`.
+	 */
+	budgetContinuations?: boolean;
+	/**
 	 * Host events mode, for a host that runs its own event bus. The manifest's top-level `events`
 	 * binding becomes the script-visible `events` global in place of the built-in bus, installed,
 	 * gated, and sealed like any other binding. Construction throws a `HostEventsError` when the
@@ -242,6 +268,13 @@ export interface RuntimeOptions {
 	 */
 	hostEvents?: boolean;
 	/**
+	 * Accepted for parity with the other runtimes, and changes nothing here. Node never counts the
+	 * time a call spends parked on a host promise, with this on or off. It always counts the time
+	 * inside a synchronous host binding: `vm`'s timeout is a watchdog that cannot be paused or
+	 * moved, and it stops host code running inside the script along with the script.
+	 */
+	countHostTime?: boolean;
+	/**
 	 * What `loadMod` does when a mod's entry cannot run (a script that was not supplied, or
 	 * one that throws). Defaults to `"throw"`. `"report"` records the failure on
 	 * `ModInstance.diagnostics` and loads the mod anyway, for a host that would rather boot
@@ -249,10 +282,34 @@ export interface RuntimeOptions {
 	 */
 	entryErrors?: EntryErrorPolicy;
 	/**
+	 * Checks, once a mod's entry has run, that every export its fills name (fragment
+	 * handlers, hook fills, command fills) was registered. `"throw"` refuses such a mod with a
+	 * `ModEntryError` naming each missing export; `"report"` records a `missing-export`
+	 * diagnostic per dangling reference and loads it. Unset, nothing is checked at load, and
+	 * the first dangling reference raises `unchecked-export-ref` on the deprecation channel.
+	 */
+	exportRefs?: ExportRefPolicy;
+	/**
 	 * Push channel for load-time mod findings (`ModDiagnostic`), raised under either entry
 	 * error policy. The same findings land on `ModInstance.diagnostics`.
 	 */
 	onModDiagnostic?: ModDiagnosticListener;
+	/**
+	 * Receives every handler failure the runtime swallows: a hook handler or hook fill that threw
+	 * (or whose promise rejected under `fireHookAsync`), an `events` subscriber that threw, and a
+	 * fragment lifecycle handler that threw. A hook handler whose promise a synchronous fire
+	 * cannot await is reported too, as an `AsyncHandlerError`. The fire's results are the same
+	 * with or without it; a listener that throws changes nothing. Held to
+	 * `spec/hook-error-tests.json`.
+	 */
+	onHookError?: HookErrorListener;
+	/**
+	 * Receives every promise rejection in the sandbox that no handler took. It is heard from the
+	 * process's `unhandledRejection` event, after the call that queued it has returned, so `mod`
+	 * is always `null` and the reason is read without running any script accessor. Held to
+	 * `spec/rejection-tests.json`.
+	 */
+	onUnhandledRejection?: UnhandledRejectionListener;
 }
 
 export interface XriptRuntime {
@@ -268,8 +325,28 @@ export interface XriptRuntime {
 	 */
 	invokeModExport(mod: string, name: string, args: unknown[]): unknown;
 	invokeModExportAsync(mod: string, name: string, args: unknown[]): Promise<unknown>;
+	/**
+	 * Fires a hook. A handler that returns a promise cannot be awaited here: its result reads as
+	 * `undefined` and `onHookError` hears an `AsyncHandlerError`. Use {@link fireHookAsync} to
+	 * await it.
+	 */
 	fireHook(hookName: string, options?: FireHookOptions): unknown[];
+	/**
+	 * {@link fireHook}, awaiting each handler's and each hook fill's promise before reading it.
+	 * Handlers still run in order within the fire; a promise that rejects reads as `undefined`.
+	 */
+	fireHookAsync(hookName: string, options?: FireHookOptions): Promise<unknown[]>;
+	/**
+	 * Emits an event to its subscribers. A subscriber that returns a promise cannot be awaited
+	 * here: its result reads as `undefined` and `onHookError` hears an `AsyncHandlerError`. Use
+	 * {@link emitAsync} to await it.
+	 */
 	emit(eventId: string, payload?: unknown): unknown[];
+	/**
+	 * {@link emit}, awaiting each subscriber's promise before reading it. Subscribers still run in
+	 * order within the emit; a promise that rejects reads as `undefined`.
+	 */
+	emitAsync(eventId: string, payload?: unknown): Promise<unknown[]>;
 	/**
 	 * Cancels every event subscription `modId` holds and returns how many there were. For
 	 * re-running one mod's scripts without unloading it; `null` clears unattributed listeners.
@@ -523,6 +600,47 @@ export function createRuntime(manifest: unknown, options: RuntimeOptions): Xript
 		return error;
 	}
 
+	const bindingRoots = new Set(Object.keys(m.bindings ?? {}));
+	const readOnlyRoots = new Set([...bindingRoots, ...PROTECTED_BUILTINS]);
+
+	/**
+	 * The load-time scan of one classic entry script, before it runs: a duplicate-declaration
+	 * warning per top-level function declared twice, and a refusal when a top-level `var`
+	 * assigns over a host binding or one of the runtime's own globals, which sloppy mode would
+	 * otherwise drop without a word.
+	 */
+	function scanScriptEntry(mod: ModInstance, script: string, code: string): void {
+		const tokens = tokenize(code);
+		for (const { name, lines } of duplicateDeclarations(tokens)) {
+			recordModDiagnostic(mod, duplicateDeclarationDiagnostic(mod.name, script, name, lines));
+		}
+		const redeclared = topLevelVarAssignments(tokens).find((name) => readOnlyRoots.has(name));
+		if (redeclared !== undefined) throw new ModEntryError(mod.name, bindingRoots.has(redeclared) ? varOverBindingMessage(redeclared) : varOverBuiltinMessage(redeclared));
+	}
+
+	function recordExports(mod: ModInstance): void {
+		(mod as { exports: readonly string[] }).exports = Object.freeze(sandbox.exportNames(mod.name));
+	}
+
+	/**
+	 * Checks every export the mod's fills name against what its entry registered, under the
+	 * export reference policy. Returns the error to throw under `"throw"`.
+	 */
+	function checkExportRefs(mod: ModInstance, hookFills: HookFill[], commandFills: CommandFill[]): Error | null {
+		const registered = new Set(mod.exports);
+		const missing = modExportReferences(mod.fragments.map((fragment) => fragment.declaration), hookFills, commandFills)
+			.filter((reference) => !registered.has(reference.export));
+		if (missing.length === 0) return null;
+		const policy = options.exportRefs;
+		if (policy === undefined) {
+			const notice = uncheckedExportRefNotice(mod.name, missing[0].export);
+			sandbox.deprecations.raise("unchecked-export-ref", notice.message, notice.replacement);
+			return null;
+		}
+		for (const reference of missing) recordModDiagnostic(mod, missingExportDiagnostic(mod.name, reference));
+		return policy === "throw" ? new ModEntryError(mod.name, missingExportsMessage(mod.name, missing)) : null;
+	}
+
 	function fragmentProfile(fragmentId: string) {
 		for (const mod of loadedMods) {
 			for (const fragment of mod.fragments) {
@@ -564,12 +682,56 @@ export function createRuntime(manifest: unknown, options: RuntimeOptions): Xript
 				continue;
 			}
 			try {
-				results.push(invokeModExport(fill.mod, fill.handler, hookFillArgs(fireOptions?.data), slotTimeoutMs(hookName)));
-			} catch {
+				const value = invokeModExport(fill.mod, fill.handler, hookFillArgs(fireOptions?.data), slotTimeoutMs(hookName), true);
+				if (value === PROMISE_RESULT) {
+					reportHookFillError(hookName, fill.mod, { name: ASYNC_HANDLER_ERROR, message: asyncHandlerMessage(hookName, "fireHookAsync()") });
+					results.push(undefined);
+				} else {
+					results.push(value);
+				}
+			} catch (error) {
+				reportHookFillError(hookName, fill.mod, error);
 				results.push(undefined);
 			}
 		}
 		return results;
+	}
+
+	async function fireHookAsyncWithFills(hookName: string, fireOptions?: FireHookOptions): Promise<unknown[]> {
+		const results = await sandbox.fireHookAsync(hookName, fireOptions);
+		if (fireOptions?.phase) return results;
+		for (const fill of hookFillRegistry) {
+			if (fill.hook !== hookName) continue;
+			const denied = deniedCapability(fill.mod, fill.handler);
+			if (denied !== undefined) {
+				auditHookFillDenial(fill.mod, fill.handler, hookName, denied);
+				results.push(undefined);
+				continue;
+			}
+			try {
+				results.push(await sandbox.invokeExportAsync(fill.handler, hookFillArgs(fireOptions?.data), fill.mod, slotTimeoutMs(hookName)));
+			} catch (error) {
+				reportHookFillError(hookName, fill.mod, error);
+				results.push(undefined);
+			}
+		}
+		return results;
+	}
+
+	/** Reports a hook fill whose export threw, or whose promise a synchronous fire could not read. */
+	function reportHookFillError(hook: string, mod: string, error: unknown): void {
+		if (!options.onHookError) return;
+		const failure = (error instanceof InvokeError && error.thrown ? error.thrown : error) as { name?: unknown; message?: unknown; stack?: unknown } | null;
+		const isObject = typeof failure === "object" && failure !== null;
+		deliver(options.onHookError, {
+			kind: "hook",
+			id: hook,
+			phase: null,
+			mod,
+			name: isObject && typeof failure.name === "string" ? failure.name : "Error",
+			message: isObject ? (typeof failure.message === "string" ? failure.message : "") : String(error),
+			stack: isObject && typeof failure.stack === "string" ? failure.stack : null,
+		});
 	}
 
 	function auditHookFillDenial(mod: string, handler: string, hook: string, capability: string): void {
@@ -597,7 +759,10 @@ export function createRuntime(manifest: unknown, options: RuntimeOptions): Xript
 		debug: options.debug,
 		onDeprecation: options.onDeprecation,
 		budgetHandlers: options.budgetHandlers,
+		budgetContinuations: options.budgetContinuations,
 		hostEvents: options.hostEvents,
+		onHookError: options.onHookError,
+		onUnhandledRejection: options.onUnhandledRejection,
 	});
 
 	function declaredOwner(name: string): string | undefined {
@@ -643,9 +808,9 @@ export function createRuntime(manifest: unknown, options: RuntimeOptions): Xript
 		return effective;
 	}
 
-	function invokeModExport(mod: string, name: string, args: unknown[], timeoutOverrideMs?: number): unknown {
+	function invokeModExport(mod: string, name: string, args: unknown[], timeoutOverrideMs?: number, markPromise = false): unknown {
 		gateModExport(mod, name);
-		return sandbox.invokeExport(name, args, mod, timeoutOverrideMs);
+		return sandbox.invokeExport(name, args, mod, timeoutOverrideMs, markPromise);
 	}
 
 	/**
@@ -681,6 +846,77 @@ export function createRuntime(manifest: unknown, options: RuntimeOptions): Xript
 		}
 	}
 
+	/**
+	 * Runs a classic mod entry's scripts as the mod, in its export namespace, and records what it
+	 * registered. Returns the entry failure, or `null`. The synchronous load cannot run the host's
+	 * microtask queue before it returns, so without `budgetContinuations` the continuations an
+	 * entry queues run after the load, outside the mod's export namespace.
+	 */
+	function loadEntry(mod: ModInstance, scripts: string[], sources: Record<string, string>, modName: string): Error | null {
+		let failure: Error | null = missingEntryScript(mod, scripts, sources);
+		if (failure !== null) return failure;
+		sandbox.setExportOwner(modName);
+		sandbox.callerContext.enter(modName);
+		try {
+			for (const script of scripts) {
+				try {
+					const code = suppliedSource(sources, script) as string;
+					assertNoCommonJS(code);
+					scanScriptEntry(mod, script, code);
+					sandbox.runEntry(code);
+				} catch (err) {
+					failure = entryFailure(mod, script, err);
+					break;
+				}
+			}
+		} finally {
+			sandbox.callerContext.leave();
+			sandbox.setExportOwner(null);
+		}
+		recordExports(mod);
+		return failure;
+	}
+
+	/** {@link loadEntry} for either entry format, letting the entry's continuations run as the mod before it returns. */
+	async function loadEntryAsync(mod: ModInstance, scripts: string[], sources: Record<string, string>, modName: string, format: string): Promise<Error | null> {
+		let failure: Error | null = missingEntryScript(mod, scripts, sources);
+		if (failure !== null) return failure;
+		sandbox.setExportOwner(modName);
+		try {
+			await sandbox.callerContext.runAsync(modName, async () => {
+				for (const script of scripts) {
+					try {
+						const code = suppliedSource(sources, script) as string;
+						assertNoCommonJS(code);
+						if (format === "module") {
+							await sandbox.evaluateModule(modName, code);
+						} else {
+							scanScriptEntry(mod, script, code);
+							sandbox.runEntry(code);
+						}
+					} catch (err) {
+						failure = entryFailure(mod, script, err);
+						break;
+					}
+				}
+				await sandbox.settleEntry();
+			});
+		} finally {
+			sandbox.setExportOwner(null);
+		}
+		recordExports(mod);
+		return failure;
+	}
+
+	/** Throws what refuses a loaded entry: its failure under the throw policy, or a missing export under `exportRefs: "throw"`. */
+	function refuseUnless(failure: Error | null, mod: ModInstance, hookFills: HookFill[], commandFills: CommandFill[]): void {
+		if (failure !== null && entryErrors === "throw") throw failure;
+		if (failure === null) {
+			const refused = checkExportRefs(mod, hookFills, commandFills);
+			if (refused !== null) throw refused;
+		}
+	}
+
 	return {
 		manifest: m,
 		execute: (code) => sandbox.callerContext.run(null, () => sandbox.execute(code)),
@@ -701,7 +937,9 @@ export function createRuntime(manifest: unknown, options: RuntimeOptions): Xript
 			return sandbox.invokeExportAsync(name, args, mod);
 		},
 		fireHook: fireHookWithFills,
+		fireHookAsync: fireHookAsyncWithFills,
 		emit: sandbox.emit,
+		emitAsync: sandbox.emitAsync,
 		cancelOwned: sandbox.cancelOwned,
 		declareEvent: (entry: HostEventDeclaration) => sandbox.declareEvent(entry) as HostEventDeclaration,
 		fireFragmentHook: fireFragmentHookFinalized,
@@ -726,27 +964,14 @@ export function createRuntime(manifest: unknown, options: RuntimeOptions): Xript
 			registerExportCapabilities(validated.name, validated.entry);
 
 			const scripts = modEntryScripts(validated.entry);
-			let failure: Error | null = missingEntryScript(mod, scripts, sources);
-			if (failure === null) {
-				sandbox.setExportOwner(validated.name);
-				sandbox.callerContext.enter(validated.name);
-				try {
-					for (const script of scripts) {
-						try {
-							const code = suppliedSource(sources, script) as string;
-							assertNoCommonJS(code);
-							sandbox.execute(code);
-						} catch (err) {
-							failure = entryFailure(mod, script, err);
-							break;
-						}
-					}
-				} finally {
-					sandbox.callerContext.leave();
-					sandbox.setExportOwner(null);
-				}
+			const load = sandbox.markModLoad(validated.name);
+			try {
+				refuseUnless(loadEntry(mod, scripts, sources, validated.name), mod, hookFills, commandFills);
+			} catch (error) {
+				load.refuse();
+				throw error;
 			}
-			if (failure !== null && entryErrors === "throw") throw failure;
+			load.keep();
 
 			hookFillRegistry.push(...hookFills);
 			loadedMods.push(mod);
@@ -768,31 +993,14 @@ export function createRuntime(manifest: unknown, options: RuntimeOptions): Xript
 			registerExportCapabilities(validated.name, validated.entry);
 
 			const scripts = modEntryScripts(validated.entry);
-			let failure: Error | null = missingEntryScript(mod, scripts, sources);
-			if (failure === null) {
-				sandbox.setExportOwner(validated.name);
-				try {
-					await sandbox.callerContext.runAsync(validated.name, async () => {
-						for (const script of scripts) {
-							try {
-								const code = suppliedSource(sources, script) as string;
-								assertNoCommonJS(code);
-								if (format === "module") {
-									await sandbox.evaluateModule(validated.name, code);
-								} else {
-									sandbox.execute(code);
-								}
-							} catch (err) {
-								failure = entryFailure(mod, script, err);
-								break;
-							}
-						}
-					});
-				} finally {
-					sandbox.setExportOwner(null);
-				}
+			const load = sandbox.markModLoad(validated.name);
+			try {
+				refuseUnless(await loadEntryAsync(mod, scripts, sources, validated.name, format), mod, hookFills, commandFills);
+			} catch (error) {
+				load.refuse();
+				throw error;
 			}
-			if (failure !== null && entryErrors === "throw") throw failure;
+			load.keep();
 
 			hookFillRegistry.push(...hookFills);
 			loadedMods.push(mod);
